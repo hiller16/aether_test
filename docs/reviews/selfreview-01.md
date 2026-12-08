@@ -21,7 +21,7 @@
 | F12 | 方向光陰影沒 texel snap 會閃爍，R07 的亮度對比量測會隨機紅 | 驗收不穩定 | 每幀把陰影相機原點對齊 1/2048 整數倍；R07 用 freezeCamera + 兩幀平均 | 計畫 §10、R07 |
 | F13 | voxel 地形同 z 的相鄰 box 面共面 → z-fighting 斑點 | 畫面噪點、R13 過不去 | 只生成暴露面（被遮擋的邊不生成幾何）+ rockInst scale +0.002 | 計畫 §11 地形條目、R13 |
 | F14 | 零配置的**靜態掃描**一定有誤報/漏報（block 大括號 vs 物件字面量、`=>` 閉包） | 掃描綠了但還在配物件 | 雙重把關：掃描器只看指派/實參位置的 `{`/`[`，並用 `HOT-BEGIN/END` 標記範圍；執行期用 heapUsed 增量（不會騙人）補驗 | 計畫 §14、Z01、Z02、Z03 |
-| F15 | 30 Hz 邏輯 + 180 Hz 渲染：如果 proxy 沒有上一 tick 的位置，物品與鑽頭會以 30 fps 抖動 | 畫面品質（優先級 1）與「插值」要求未達成 | 新增 `prevPos`（49,152 B，render 群，每 tick 一次 memcpy），插值 `lerp(prevPos, pos, α)`；跨格物品直接對位不插值 | 計畫 §5 新增 `prevPos`、§4 插值條目 |
+| F15 | 30 Hz 邏輯 + 180 Hz 渲染：如果 proxy 沒有上一 tick 的位置，物品與鑽頭會以 30 fps 抖動 | 畫面品質（優先級 1）與「插值」要求未達成 | 新增 `prevDist`（131,072 B，render 群，每 tick 一次 memcpy；實作時比 `prevPos` 更省，因為世界座標本來就由 cell+dist 算出），插值 `lerp(prevDist, dist, α)`；跳變超過一個 tick 的行進量（交棒、倒帶載入）就直接對位不插值 | 計畫 §5 新增 `prevPos`、§4 插值條目 |
 | F16 | HUD 每秒 4 次的上限 vs「即時產出速率/ GPU 幀時間」：timestamp 讀回本身有 1～3 幀延遲 | HUD 抖動或超標寫入 | 30 秒滑動窗口 + 4 Hz 顯示；讀不到時顯示最後值並轉灰，不額外寫 DOM | 計畫 §13、Z05、P01 |
 | F17 | 單一檔交付若用 `fetch` 載入 WGSL，`file://` 會被 CORS 擋 | 雙擊打不開（交付定義失敗） | WGSL 一律以 JS 字串在建置期內嵌（`AF.SHADERS`），交付路徑上零 fetch | 計畫 §0、S01、R02 |
 | F18 | esbuild minify 不會壓縮模板字串**內部**的 WGSL，min 版收益主要来自 JS | 對 minify 大小的期待要校正 | 回報 raw / gzip / min / min+gzip 四個數字並實測 min 版可跑（不拿 min 版冒充交付檔） | S03、S04、minify 政策 §0 |

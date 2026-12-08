@@ -155,6 +155,27 @@ function deliveryChecks(build) {
   add('gzip size inside the 450,000 B budget', build.gz <= 450000, build.gz + ' B');
 }
 
+// R02 (docs/acceptance.md): the modules are one classic script, so a module that captures another
+// namespace into a const at load time must not run before the module that defines it.
+function moduleChecks() {
+  const man = JSON.parse(fs.readFileSync(path.join(ROOT, 'src', 'manifest.json'), 'utf8'));
+  const bad = [];
+  const defined = {};
+  for (const name of man.scripts) {
+    const text = fs.readFileSync(path.join(ROOT, 'src', name), 'utf8');
+    const own = {};
+    for (const token of text.match(/AF\.[A-Z][A-Z0-9_]* =/g) || []) own[token.slice(3, -2)] = name;
+    const head = text.split(/\r?\n/).slice(0, 20).join('\n');
+    for (const token of head.match(/AF\.[A-Z][A-Z0-9_]*/g) || []) {
+      const ns = token.slice(3);
+      if (!defined[ns] && !own[ns]) bad.push(name + ' reads AF.' + ns);
+    }
+    for (const ns of Object.keys(own)) defined[ns] = name;
+  }
+  add('R02 delivered modules load in dependency order', bad.length === 0,
+    bad.length ? bad.join(', ') + ' before it is exported' : man.scripts.length + ' modules, manifest order');
+}
+
 // Z01/Z02 (docs/acceptance.md): the tick path is scanned for allocation syntax and then run for
 // 10,000 ticks in a child process to see whether the heap actually grows.
 function allocChecks() {
@@ -187,6 +208,7 @@ function allocChecks() {
 
   const build = require('../tools/build.js').build();
   deliveryChecks(build);
+  moduleChecks();
   allocChecks();
 
   if (fs.existsSync(path.join(ROOT, 'tests', 'logic.js'))) {

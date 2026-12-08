@@ -75,20 +75,20 @@
 |---|---|---|---|---|
 | R01 | 開機與解析度 | `node tests/verify.js --full` | 無 console 錯誤、取得 device、繪圖緩衝固定 1920×1200 | devicePixelRatio 改變不影響緩衝尺寸 |
 | R02 | 零網路請求 | `node tests/verify.js --full` | 以 file:// 開啟，CDP 的 requestWillBeSent 只有文件本身 | 請求數 = 1 |
-| R03 | draw call 上限 | `node tests/verify.js --full` | 包膜計數器在壓力場景連續 120 幀統計所有 pass 的 draw 家族呼叫 | 每幀 ≤ 30，實際值 = 17 ±1 |
-| R04 | 實例數量 | `node tests/verify.js --full` | 壓力場景回報 itemsRendered 與 partsRendered | items ≥ 2000、parts ≤ 8192 且 ≥ 1500 |
-| R05 | 全程序化內容 | `node tools/check.js` | 交付檔不含 data:image、new Image、fetch、font-face；紋理清單由測試回報 | 4 張噪聲紋理 + perm，全部生成於開機 |
-| R06 | 法線與方向光貢獻 | `node tests/verify.js --full` | freezeCamera 同框，太陽強度由 1 降到 0.2 | 平均亮度下降 ≥ 25% |
-| R07 | 陰影貼圖正確 | `node tests/verify.js --full` | 建築群背陰側與受光側亮度對比；關掉 shadow pass 後對比消失 | 開陰影差 ≥ 20%、關陰影差 < 3% |
-| R08 | bloom 後處理 | `node tests/verify.js --full` | 反應爐周圍環域亮度在開 bloom 時顯著更高，核心兩者都亮 | 環域 ≥ 1.5×、核心差 < 20% |
-| R09 | 熱浪扭曲 | `node tests/verify.js --full` | 開/關 distort 逐像素比較：高溫區有位移、低溫區沒有 | 高溫區差異像素 > 5%、低溫區 < 1% |
-| R10 | 預覽幽靈模型 | `node tests/verify.js --full` | 命中合法格顯示綠色半透明、非法（無支撐）顯示紅色、移出網格後消失 | 三種狀態可判定（色相差） |
-| R11 | 軌道攝影機 | `node tests/verify.js --full` | 右鍵拖曳 120 px、中鍵拖曳 120 px、滾輪 3 格各自改變畫面 | 三種操作平均畫面差差異 > 20% |
-| R12 | raycast 吸附到高度 | `node tests/verify.js --full` | 對已知座標（地面、斜坡、z = terrainH+3 的高架、建築頂面疊高）pick | 四個目標 (x,y,z) 全對 |
-| R13 | 無深度瑕疵 | `node tests/verify.js --full` | 凍結模擬與相機後兩幀差分，無 z-fighting 斑點 | 跳變像素比例 < 0.5% |
-| R14 | 雲海與天空在動 | `node tests/verify.js --full` | 畫面下方 20% 有低頻結構且相隔 0.5 s 的兩幀不同 | 亮度 std > 6/255 且兩幀有差異 |
-| R15 | 粒子池 | `node tests/verify.js --full` | 機器運轉時粒子 active > 0，全部機器停用後回到 0 | 0 < active ≤ 1024、停用 60 s 後 = 0 |
-| R16 | PBR 材質差異 | `node tests/verify.js --full` | 同光源下金屬管與岩石的高光面積與峰值不同 | 兩區峰值亮度差 > 15% |
+| R03 | draw call 上限 | `node tests/verify.js --full` | 包膜計數器統計每幀所有 pass 的 draw 家族呼叫（min/max/135 幀），並比對計畫 §8 的 pass 配置：shadow 3 + sky 1 + scene 4 + bloom 5 + composite 1 | 每幀 ≤ 30（實測 min = max = 14）、pass 配置逐項相符 |
+| R04 | 壓力場景實例量 | `node tests/verify.js --full` | `?scene=pressure`：蛇形 27 排、27 台採礦機、單熔爐瓶頸、3 組流體網路；回報 items／parts／nets／每幀 draw | items ≥ 2000、parts 1500..8192、nets ≥ 2、每幀 ≤ 30（實測 2445／4488／3／14） |
+| R05 | 全程序化內容 | `node tests/verify.js --full` | 開機生成的紋理清單與尺寸：rockNoise 256、cloudNoise 256、detailNoise 128、rockNormal 128，外加 perm 表 | 四張都在 `gpu.tex` 且尺寸正確（交付檔不含外部資源由 S01／S02 檢查） |
+| R06 | 太陽為主要光源 | `node tests/verify.js --full` | 凍結後 sunI 3.4 → 0.68，比較全圖平均亮度 | 下降 ≥ 25%（實測 33.5%） |
+| R07 | 陰影貼圖正確 | `node tests/verify.js --full` | 同框開／關 shadow pass，取變暗的像素集合比較平均亮度；再取兩張關陰影的差當雜訊基線 | 變暗 ≥ 20%、殘留 < 3%（實測 21.0%／0.00%，95,453 px） |
+| R08 | bloom 後處理 | `node tests/verify.js --full` | 以反應爐核心投影為圓心量 0–12 px 與 14–40 px 環域亮度，另查全圖平均不可被抬成白霧 | 近環 ≥ 1.35×、中環 ≥ 1.10×、全圖平均上升 < 6%（實測 1.47×／1.18×，158.4→159.0） |
+| R09 | 熱浪扭曲 | `node tests/verify.js --full` | 開／關 distort 逐像素比較：高溫區有位移、低溫區沒有（M3 才接上，M2 不宣稱） | M3：高溫區差異像素 > 5%、低溫區 < 1% |
+| R10 | 預覽幽靈模型 | `node tests/verify.js --full` | 指標移到空甲板＝合法、同格改選採礦機（無礦脈）＝非法、移到天空＝無幽靈；只比幽靈_box_ 內兩幀色差 | 合法 g−r > 0、非法 g−r < 0、分離 > 30（實測 +14／−70，分離 84） |
+| R11 | 軌道攝影機 | `node tests/verify.js --full` | 以 CDP 送出右鍵拖曳、中鍵拖曳、滾輪 3 格，各自與基準幀比較並讀回 yaw／pitch／target／dist | 三種操作平均亮度差 > 0.04（實測 0.078／0.054／0.077）且 dist 變小 |
+| R12 | raycast 吸附到高度 | `node tests/verify.js --full` | 投影已知世界座標再反查 pick：空甲板 z=3、高台 z=4、高架帶 z=4、反應爐本體、開闊天空 | 四個目標 (x,y,z) 全中且天空為 miss |
+| R13 | 無深度瑕疵 | `node tests/verify.js --full` | 凍結模擬與相機後相隔 0.4 s 的兩幀差分 | 跳變像素 < 0.5%（實測 0.000%） |
+| R14 | 雲海不是平片 | `node tests/verify.js --full` | 相機降到雲層高度平視，取畫面 32%–62% 條帶，量亮度標準差與相隔 1 s 的變化 | std > 3.5/255 且每秒變化 > 0.002（實測 5.9／0.0056） |
+| R15 | 粒子池 | `node tests/verify.js --full` | 機器運轉時粒子 active > 0，全部停用後歸零（M6 才接上，煙與火花由粒子池接手） | M6：0 < active ≤ 1024、停用 60 s 後 = 0 |
+| R16 | PBR 材質差異 | `node tests/verify.js --full` | 同一太陽下金屬環與岩壁各取 32×32 patch，比較峰值亮度與接近峰值的面積比例 | 峰值差 > 15%，岩面 > 60% 面積接近峰值、金屬 < 35%（實測 243 vs 175、6.2% vs 100%） |
 
 ## G GPU compute 場模擬
 

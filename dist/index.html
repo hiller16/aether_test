@@ -19,6 +19,11 @@
     background: rgba(6, 12, 20, .82); letter-spacing: .04em; white-space: pre;
   }
   #boot b { color: #8fd3ff; }
+  /* Once the renderer is up the same panel becomes the status readout in the corner. */
+  #boot.live {
+    left: 12px; top: 12px; transform: none; text-align: left;
+    font: 12px/1.55 Consolas, "Courier New", monospace; letter-spacing: 0;
+  }
 </style>
 </head>
 <body>
@@ -26,16 +31,555 @@
 <div id="hud"><div id="boot">Aether Forge</div></div>
 <script>
 
+globalThis.AF = globalThis.AF || { SHADERS: {} };
+AF.SHADERS["common"] = `// Shared structures and helpers. Concatenated with one pass module per shader module,
+// so this file declares no entry points.
+
+struct Scene {
+  viewProj : mat4x4<f32>,
+  invViewProj : mat4x4<f32>,
+  sunViewProj : mat4x4<f32>,
+  camPosFov : vec4f,      // xyz camera position, w fov in radians
+  sunDirPow : vec4f,      // xyz direction to the sun, w intensity (R06 turns this down)
+  camRight : vec4f,       // xyz camera right, w near plane
+  camUp : vec4f,          // xyz camera up, w far plane
+  params : vec4f,         // x time, y shadow texel, z flags (bit0 shadow), w exposure
+  params2 : vec4f,        // x bloom strength, y bloom cut, z bloom spread, w unused
+};
+
+struct Mats {
+  albedo : array<vec4<f32>, 16>,   // rgb albedo, w roughness
+  params : array<vec4<f32>, 16>,   // x metalness, y emissive, z emissive gain, w spare
+  ambient : vec4<f32>,             // rgb sky ambient, w ground bounce
+  fog : vec4<f32>,                 // rgb fog colour, w density
+  ghost : vec4<f32>,               // rgb of the placement preview, w alpha (green / red)
+};
+
+// One instance: where it is, how it is turned, and the two animation scalars.
+// The locations match the instance vertex buffer (stride 48 B, offsets 0 / 16 / 32).
+struct Inst {
+  @location(4) posScale : vec4f,   // xyz world position of the cell centre, w uniform scale
+  @location(5) quat : vec4f,       // orientation
+  @location(6) misc : vec4f,       // x part base, y phase, z emissive factor, w flags
+};
+
+// The combined geometry lives in a storage buffer so a single draw can render every part: the
+// instance carries the vertex offset of its own part, which the fixed function index step cannot.
+// Two vec4 per vertex (32 B) matches src/mesh.js: a = (position.xyz, palette index),
+// b = (normal.xyz, emissive / displacement hint).
+struct VGeom {
+  a : vec4f,
+  b : vec4f,
+};
+
+@group(0) @binding(0) var<uniform> scene : Scene;
+@group(0) @binding(1) var<uniform> mats : Mats;
+@group(0) @binding(2) var shadowMap : texture_depth_2d;
+@group(0) @binding(3) var shadowSampler : sampler_comparison;
+@group(0) @binding(4) var rockNoise : texture_2d<f32>;
+@group(0) @binding(5) var detailNoise : texture_2d<f32>;
+@group(0) @binding(6) var cloudNoise : texture_2d<f32>;
+@group(0) @binding(7) var noiseSampler : sampler;
+@group(0) @binding(8) var<uniform> perm : array<u32, 128>;
+@group(0) @binding(9) var hdrTex : texture_2d<f32>;
+@group(0) @binding(10) var hdrSampler : sampler;
+@group(0) @binding(11) var<storage, read> geom : array<VGeom>;
+
+// A geometry vertex. material.x indexes the palette, material.y is an emissive/displacement hint.
+struct VIn {
+  @location(0) pos : vec3f,
+  @location(1) nrm : vec3f,
+  @location(2) mat : vec2f,
+};
+
+struct VSOut {
+  @builtin(position) clip : vec4f,
+  @location(0) world : vec3f,
+  @location(1) normal : vec3f,
+  @location(2) matEmissive : vec2f,   // palette index, emissive factor
+  @location(3) depth : f32,
+};
+
+fn qrot(q : vec4f, v : vec3f) -> vec3f {
+  let t = cross(q.xyz, v) * 2.0;
+  return v + q.w * t + cross(q.xyz, t);
+}
+
+// 3D value noise built from the same permutation table the CPU generated.
+// perm is the 512 byte permutation table of mesh.js packed into 128 u32 (little endian)
+fn permAt(i : u32) -> u32 { return (perm[(i >> 2u) & 127u] >> ((i & 3u) * 8u)) & 255u; }
+
+fn hash3(i : vec3i) -> f32 {
+  let a = permAt(u32(i.x) * 7u + u32(i.y) * 37u + u32(i.z) * 113u);
+  let b = permAt(u32(i.z) * 13u + u32(i.x) * 59u + u32(i.y) * 23u);
+  return f32(a ^ (b << 3u)) / 255.0;
+}
+
+fn vnoise(p : vec3f) -> f32 {
+  let i = vec3i(floor(p));
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  var n = mix(
+    mix(mix(hash3(i), hash3(i + vec3i(1, 0, 0)), u.x),
+        mix(hash3(i + vec3i(0, 1, 0)), hash3(i + vec3i(1, 1, 0)), u.x), u.y),
+    mix(mix(hash3(i + vec3i(0, 0, 1)), hash3(i + vec3i(1, 0, 1)), u.x),
+        mix(hash3(i + vec3i(0, 1, 1)), hash3(i + vec3i(1, 1, 1)), u.x), u.y), u.z);
+  return n * 2.0 - 1.0;
+}
+
+fn fbm3(p : vec3f, oct : u32) -> f32 {
+  var sum = 0.0;
+  var amp = 0.5;
+  var freq = 1.0;
+  var norm = 0.0;
+  for (var i = 0u; i < oct; i = i + 1u) {
+    sum = sum + vnoise(p * freq) * amp;
+    norm = norm + amp;
+    amp = amp * 0.5;
+    freq = freq * 2.03;
+  }
+  return sum / norm;
+}
+
+const PI = 3.14159265;
+
+fn distributionGGX(nDotH : f32, rough : f32) -> f32 {
+  let a = rough * rough;
+  let a2 = a * a;
+  let d = max(nDotH * nDotH * (a2 - 1.0) + 1.0, 1e-5);
+  return a2 / (PI * d * d);
+}
+
+fn geometrySmith(nDotV : f32, nDotL : f32, rough : f32) -> f32 {
+  let r = rough + 1.0;
+  let k = (r * r) / 8.0;
+  return (nDotV / (nDotV * (1.0 - k) + k)) * (nDotL / (nDotL * (1.0 - k) + k));
+}
+
+fn fresnelSchlick(u : f32, f0 : vec3f) -> vec3f {
+  return f0 + (vec3f(1.0) - f0) * pow(1.0 - u, 5.0);
+}
+
+// 3x3 PCF over the 2048 squared shadow map. No early return on the sampled path: a return that
+// depends on the pixel would leave textureSampleCompare in non-uniform control flow.
+fn shadowFactor(world : vec3f, nDotL : f32) -> f32 {
+  if (scene.params.z < 0.5) { return 1.0; }        // shadow pass disabled (R07 comparison)
+  let sp = scene.sunViewProj * vec4f(world, 1.0);
+  let ndc = sp.xyz / max(sp.w, 1e-4);
+  let uvRaw = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  let inside = select(0.0, 1.0,
+    uvRaw.x >= 0.0 && uvRaw.x <= 1.0 && uvRaw.y >= 0.0 && uvRaw.y <= 1.0);
+  let uv = clamp(uvRaw, vec2f(0.0), vec2f(1.0));
+  // Depth runs from near 1 to far 140 in an orthographic box around the island, so one unit of
+  // NDC depth is about 0.068 m. The old 0.0016..0.0060 range was 11..40 texels of slack and
+  // swallowed every part shorter than a belt deck, which is why nothing looked shadowed.
+  let bias = max(0.00022, 0.00095 * (1.0 - nDotL));
+  let t = scene.params.y;
+  var sum = 0.0;
+  for (var y = -1; y <= 1; y = y + 1) {
+    for (var x = -1; x <= 1; x = x + 1) {
+      sum = sum + textureSampleCompareLevel(shadowMap, shadowSampler, uv + vec2f(f32(x), f32(y)) * t,
+        ndc.z - bias);
+    }
+  }
+  return mix(1.0, sum / 9.0, inside);
+}
+
+fn luminance(c : vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
+
+fn acesTonemap(c : vec3f) -> vec3f {
+  return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+}
+
+fn toSrgb(c : vec3f) -> vec3f {
+  return mix(c * 12.92, 1.055 * pow(max(c, vec3f(1e-5)), vec3f(1.0 / 2.4)) - 0.055,
+    step(vec3f(0.0031308), c));
+}
+`;
+AF.SHADERS["sky"] = `// Procedural sky: one full screen triangle, no geometry buffers at all.
+
+struct SkyVSOut {
+  @builtin(position) clip : vec4f,
+  @location(0) dir : vec3f,
+};
+
+@vertex
+fn vsSky(@builtin(vertex_index) vi : u32) -> SkyVSOut {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  let ndc = p[vi];
+  var out : SkyVSOut;
+  out.clip = vec4f(ndc, 0.999, 1.0);
+  let far = scene.invViewProj * vec4f(ndc, 1.0, 1.0);
+  let world = far.xyz / far.w;
+  out.dir = normalize(world - scene.camPosFov.xyz);
+  return out;
+}
+
+const SUN_REF = 3.4;      // the sun intensity render.js runs at, so the sky dims with the sun
+
+@fragment
+fn fsSky(in : SkyVSOut) -> @location(0) vec4f {
+  let d = normalize(in.dir);
+  let up = clamp(d.z, 0.0, 1.0);
+  let sunDir = normalize(scene.sunDirPow.xyz);
+  let sun = max(dot(d, sunDir), 0.0);
+  // The whole sky is sunlight, so turning the sun down darkens the sky too (R06).
+  let day = clamp(scene.sunDirPow.w / SUN_REF, 0.0, 1.25);
+
+  // zenith to horizon, then a warm band low in the sky on the sun's side
+  var col = mix(vec3f(0.42, 0.60, 0.86), vec3f(0.030, 0.095, 0.30), pow(up, 0.55));
+  let sunFlat = normalize(vec2f(sunDir.x, sunDir.y) + vec2f(1e-4, 0.0));
+  let az = max(dot(normalize(d.xy + vec2f(1e-5, 0.0)), sunFlat), 0.0);
+  col = mix(col, vec3f(0.95, 0.72, 0.46), pow(1.0 - up, 3.5) * pow(az, 2.5) * 0.85 * day);
+  // a thin haze sitting exactly on the horizon line
+  col = mix(col, vec3f(0.66, 0.75, 0.87), pow(1.0 - up, 14.0) * 0.80);
+
+  // glow, then the disc itself
+  col += vec3f(1.0, 0.80, 0.55) * (pow(sun, 8.0) * 0.30 + pow(sun, 120.0) * 1.30) * day;
+  col += vec3f(9.5, 8.2, 6.0) * smoothstep(0.9986, 0.9996, sun) * day;
+
+  // nebula banding from fbm so the sky is never a flat gradient, and stars in the dark part
+  let n = fbm3(d * 2.6 + vec3f(0.0, 0.0, scene.params.x * 0.004), 4u);
+  col += vec3f(0.04, 0.08, 0.15) * smoothstep(0.05, 0.80, n) * (0.25 + 0.75 * up);
+  let cell = floor(d * 300.0);
+  let star = fract(sin(dot(vec2f(cell.x + cell.z * 0.37, cell.y - cell.z * 0.21),
+    vec2f(12.9898, 78.233))) * 43758.5453);
+  let dark = 1.0 - smoothstep(0.15, 0.55, luminance(col));
+  if (star > 0.9982 && up > 0.10) { col += vec3f(0.70, 0.82, 1.0) * dark * up; }
+
+  // Below the horizon the island hangs over the cloud sea. Projecting the ray onto a plane
+  // gives the parallax that makes it read as a surface far below instead of a backdrop.
+  if (d.z < 0.0) {
+    let proj = d.xy / max(-d.z, 0.05);
+    let t = clamp(-d.z * 2.2, 0.0, 1.0);
+    let drift = scene.params.x * 0.008;
+    let swirl = fbm3(vec3f(proj * 0.55 + vec2f(drift, drift * 0.4), scene.params.x * 0.010), 4u);
+    let puff = clamp(swirl * 1.45 + 0.45, 0.0, 1.0);
+    let deck = vec3f(0.78, 0.85, 0.98) * (0.30 + 1.05 * puff) * (0.35 + 0.70 * day);
+    // distant cloud deck sinks into the horizon haze, which keeps the noise from aliasing
+    let fade = 1.0 - smoothstep(2.0, 7.0, length(proj));
+    col = mix(col, deck, t * 0.95 * fade);
+  }
+  // Everything above is scattered sunlight, so dimming the sun dims the whole sky (R06).
+  return vec4f(col * mix(0.30, 1.0, min(day, 1.0)), 1.0);
+}
+`;
+AF.SHADERS["pbr"] = `// Opaque scene geometry: buildings, terrain rocks, items, cloud sea, ghost preview.
+
+// Sun intensity the frame is authored at (render.js), shared with sky.wgsl.
+const SUN_REF = 3.4;
+
+struct Out {
+  @builtin(position) clip : vec4f,
+  @location(0) world : vec3f,
+  @location(1) normal : vec3f,
+  @location(2) matEm : vec2f,      // palette index, emissive factor
+  @location(3) fogDepth : f32,
+};
+
+fn rotY(v : vec3f, a : f32) -> vec3f {
+  let c = cos(a);
+  let s = sin(a);
+  return vec3f(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+}
+
+// Buildings and items: the instance carries the part offset, a spin phase (rollers, drill)
+// and an optional material override.
+@vertex
+fn vsParts(@builtin(vertex_index) vi : u32, inst : Inst) -> Out {
+  let base = u32(inst.misc.x);
+  let v = geom[vi + base];
+  var local = v.a.xyz * inst.posScale.w;
+  local = rotY(local, inst.misc.y);
+  var nrm = rotY(v.b.xyz, inst.misc.y);
+  nrm = qrot(inst.quat, nrm);
+  let world = qrot(inst.quat, local) + inst.posScale.xyz;
+  var o : Out;
+  o.clip = scene.viewProj * vec4f(world, 1.0);
+  o.world = world;
+  o.normal = normalize(nrm);
+  o.matEm = vec2f(select(v.a.w, inst.misc.w - 1.0, inst.misc.w > 0.5), inst.misc.z);
+  o.fogDepth = length(world - scene.camPosFov.xyz);
+  return o;
+}
+
+// Terrain rocks get the same noise displacement as the shadow pass, so their silhouettes and
+// self shadows agree. The vertex normal is nudged along the noise gradient for a chunkier read.
+@vertex
+fn vsRock(@builtin(vertex_index) vi : u32, inst : Inst) -> Out {
+  let v = geom[vi + u32(inst.misc.x)];
+  let local = v.a.xyz * inst.posScale.w;
+  let amp = 0.08 + 0.22 * v.b.w;
+  let np = local * 1.3 + inst.posScale.xyz;
+  let n = fbm3(np, 3u);
+  let world = qrot(inst.quat, local + v.b.xyz * n * amp) + inst.posScale.xyz;
+  var o : Out;
+  o.clip = scene.viewProj * vec4f(world, 1.0);
+  o.world = world;
+  o.normal = normalize(qrot(inst.quat, v.b.xyz) + v.b.xyz * n * 0.35);
+  o.matEm = vec2f(v.a.w, inst.misc.z);
+  o.fogDepth = length(world - scene.camPosFov.xyz);
+  return o;
+}
+
+// Cloud sea billboard: the quad is expanded in the camera plane in world space.
+@vertex
+fn vsCloud(@builtin(vertex_index) vi : u32, inst : Inst) -> Out {
+  let v = geom[vi + u32(inst.misc.x)];
+  let s = inst.posScale.w;
+  let world = inst.posScale.xyz + scene.camRight.xyz * (v.a.x * s) + scene.camUp.xyz * (v.a.y * s);
+  var o : Out;
+  o.clip = scene.viewProj * vec4f(world, 1.0);
+  o.world = world;
+  // normal.xy carries the quad local coordinate so the fragment can round the puff off, and
+  // misc.x carries a per instance seed so no two puffs share the same silhouette.
+  o.normal = vec3f(v.a.x, v.a.y, 0.0);
+  o.matEm = vec2f(inst.misc.w, inst.misc.z);
+  o.fogDepth = length(world - scene.camPosFov.xyz);
+  return o;
+}
+
+struct FSIn {
+  @location(0) world : vec3f,
+  @location(1) normal : vec3f,
+  @location(2) matEm : vec2f,
+  @location(3) fogDepth : f32,
+};
+
+fn applyFog(col : vec3f, depth : f32, height : f32) -> vec3f {
+  let d = mats.fog.w;
+  let f = 1.0 - exp(-depth * d * exp(-max(height, 0.0) * 0.09));
+  return mix(col, mats.fog.rgb, clamp(f, 0.0, 1.0));
+}
+
+@fragment
+fn fsPbr(in : FSIn) -> @location(0) vec4f {
+  let mi = min(u32(in.matEm.x), 15u);
+  let base = mats.albedo[mi];
+  let mp = mats.params[mi];
+  let rough = clamp(base.w, 0.04, 1.0);
+  let metal = mp.x;
+
+  // triplanar rock detail keeps the surface from reading as flat plastic
+  let detail = textureSampleLevel(rockNoise, noiseSampler, fract(in.world.xz * 0.12), 1.0).r;
+  let sparkle = textureSampleLevel(detailNoise, noiseSampler, fract(in.world.xy * 1.7), 2.0).r;
+  var albedo = base.rgb * (0.82 + 0.36 * mix(0.5, detail, step(0.5, mp.w)));
+  albedo += sparkle * 0.05 * metal;
+
+  var n = normalize(in.normal);
+  let v = normalize(scene.camPosFov.xyz - in.world);
+  // nothing is back face culled (procedural winding), so point the normal at the viewer
+  if (dot(n, v) < 0.0) { n = -n; }
+  let l = normalize(scene.sunDirPow.xyz);
+  let h = normalize(v + l);
+  let nDotV = max(dot(n, v), 1e-4);
+  let nDotL = max(dot(n, l), 0.0);
+  let nDotH = max(dot(n, h), 0.0);
+  let vDotH = max(dot(v, h), 0.0);
+
+  let f0 = mix(vec3f(0.04), albedo, metal);
+  let f = fresnelSchlick(vDotH, f0);
+  let d = distributionGGX(nDotH, rough);
+  let g = geometrySmith(nDotV, nDotL, rough);
+  let spec = (d * g) / (4.0 * nDotV * nDotL + 1e-5);
+  let kD = (vec3f(1.0) - f) * (1.0 - metal);
+
+  let shadow = shadowFactor(in.world, nDotL);
+  let sunI = scene.sunDirPow.w;
+  // Cook-Torrance: the specular lobe carries the Fresnel term, otherwise a rough dielectric
+  // gets a white highlight far brighter than its diffuse colour and the whole frame washes out.
+  var col = (kD * albedo / PI + f * spec) * sunI * shadow * nDotL;
+
+  // hemispheric ambient: sky above, warm bounce from the island below
+  let hemi = 0.5 + 0.5 * n.z;
+  // Ambient is scattered sunlight too, so it follows the sun: turning sunI down has to darken
+  // the frame as a whole (R06), not just the direct lobe.
+  let day = mix(0.30, 1.0, min(sunI / SUN_REF, 1.0));
+  // A surface in shadow is also cut off from the sky dome, so ambient follows the shadow map as
+  // a cheap occlusion term. Without it the shadowed pixels only lose the direct lobe and the
+  // whole island looks flatly lit.
+  let amb = (mix(mats.ambient.rgb * 0.35, mats.ambient.rgb, hemi)
+    + mats.fog.rgb * mats.ambient.w * (1.0 - hemi) * 0.25) * day * mix(1.0, 0.55, 1.0 - shadow);
+  col += amb * albedo * (1.0 - metal * 0.7);
+
+  // Cheap analytic sky for the specular reflection. Metals have no diffuse term at all, so
+  // without something to reflect they read as holes cut in the frame.
+  let refl = normalize(reflect(-v, n));
+  let env = mix(mats.fog.rgb * vec3f(0.55, 0.62, 0.80), vec3f(0.36, 0.54, 0.80),
+    clamp(refl.z * 0.5 + 0.5, 0.0, 1.0))
+    + vec3f(1.0, 0.86, 0.62) * pow(max(dot(refl, l), 0.0), 40.0) * 0.55 * sunI * shadow;
+  col += env * f * (1.0 - rough * 0.55);
+
+  col += albedo * (mp.y * in.matEm.y) * (0.6 + 0.9 * sparkle);
+  col = applyFog(col, in.fogDepth, in.world.z);
+  return vec4f(col, 1.0);
+}
+
+@fragment
+fn fsCloud(@location(0) world : vec3f, @location(1) normal : vec3f,
+           @location(2) matEm : vec2f, @location(3) fogDepth : f32) -> @location(0) vec4f {
+  // Each billboard is one puff. normal.xy is its local coordinate (-0.5..0.5) so the silhouette
+  // rounds off instead of showing a square quad edge, matEm.x is a per instance seed so no two
+  // puffs share a shape, and matEm.y was baked per instance for brightness and opacity - a stack
+  // of identical quads converges to one flat sheet.
+  let p = normal.xy;
+  let mask = clamp(1.0 - dot(p, p) * 4.0, 0.0, 1.0);
+  let uv = p * 1.7 + vec2f(matEm.x * 4.31, matEm.x * 7.13)
+    + vec2f(scene.params.x * 0.05, scene.params.x * 0.019);
+  var a = textureSampleLevel(cloudNoise, noiseSampler, uv, 0.0).r
+    + 0.45 * textureSampleLevel(cloudNoise, noiseSampler, uv * 2.7 + vec2f(0.31, 0.17), 0.0).r;
+  a = pow(clamp(a * 0.95 - 0.16, 0.0, 1.0), 1.25) * mask;
+  let shade = 0.55 + 0.45 * textureSampleLevel(rockNoise, noiseSampler, uv * 1.7, 1.0).r;
+  let puff = matEm.y;                          // 0.30 .. 0.75
+  // Light the puff from the sun side instead of shading it flat, so the sea has a direction to
+  // its light: the rim towards the sun reads bright, the far rim falls into grey.
+  let lit = 0.74 + 0.62 * clamp(dot(p, scene.sunDirPow.xy) * 2.6 + 0.35, 0.0, 1.0);
+  let col = mix(mats.fog.rgb * vec3f(0.34, 0.40, 0.56), vec3f(0.98, 1.00, 1.08), pow(shade, 1.9))
+    * (0.24 + 0.17 * scene.sunDirPow.w)        // normalised, so sunI = 3.4 lands near 1.0
+    * (0.10 + 1.55 * a) * (0.45 + 1.05 * puff) * lit;
+  let edge = 1.0 - clamp(fogDepth / 190.0, 0.0, 1.0);
+  return vec4f(col, a * edge * (0.30 + 0.70 * puff));
+}
+
+// Ghost preview: unlit, alpha blended, gently pulsing so it reads as a hologram.
+@fragment
+fn fsGhost(@location(0) world : vec3f, @location(1) normal : vec3f,
+           @location(2) matEm : vec2f, @location(3) fogDepth : f32) -> @location(0) vec4f {
+  let pulse = 0.75 + 0.25 * sin(scene.params.x * 5.0);
+  return vec4f(mats.ghost.rgb * pulse * 1.6, mats.ghost.w);
+}
+`;
+AF.SHADERS["shadow"] = `// Depth only pass. Two entry points: the combined building/item geometry (rigid instance
+// transform) and the terrain rocks (same plus the noise displacement, so the silhouette matches
+// the colour pass). Geometry comes from the storage buffer, offset per instance by its part base.
+
+@vertex
+fn vsParts(@builtin(vertex_index) vi : u32, inst : Inst) -> @builtin(position) vec4f {
+  let v = geom[vi + u32(inst.misc.x)];
+  let p = qrot(inst.quat, v.a.xyz * inst.posScale.w) + inst.posScale.xyz;
+  return scene.sunViewProj * vec4f(p, 1.0);
+}
+
+@vertex
+fn vsRock(@builtin(vertex_index) vi : u32, inst : Inst) -> @builtin(position) vec4f {
+  let v = geom[vi + u32(inst.misc.x)];
+  let local = v.a.xyz * inst.posScale.w;
+  let amp = 0.08 + 0.22 * v.b.w;
+  let p = local + v.b.xyz * fbm3(local * 1.3 + inst.posScale.xyz, 2u) * amp;
+  let world = qrot(inst.quat, p) + inst.posScale.xyz;
+  return scene.sunViewProj * vec4f(world, 1.0);
+}
+`;
+AF.SHADERS["bloom"] = `// Bloom chain (plan section 8, passes 8..12): threshold + downsample, two separable 9-tap
+// blurs, two wider upsample passes. Every pass is a full screen triangle drawn at the size of
+// its own render target; the uv comes from the interpolated vertex position and the tap
+// offsets from textureDimensions of the sampled texture, so one shader module serves all
+// five resolutions without a destination size uniform.
+
+struct FsVSOut {
+  @builtin(position) clip : vec4f,
+  @location(0) uv : vec2f,
+};
+
+const BLUR_W = array<f32, 5>(0.2270270, 0.1945946, 0.1216216, 0.0540541, 0.0162162);
+
+@vertex
+fn vsFs(@builtin(vertex_index) vi : u32) -> FsVSOut {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var o : FsVSOut;
+  o.clip = vec4f(p[vi], 0.0, 1.0);
+  o.uv = (p[vi] + vec2f(1.0, 1.0)) * 0.5;
+  return o;
+}
+
+fn srcTexel() -> vec2f {
+  let d = textureDimensions(hdrTex);
+  return vec2f(1.0 / f32(d.x), 1.0 / f32(d.y));
+}
+
+// spread widens the footprint without changing the tap count, which is what the upsample
+// passes need to reach further than the level they were blurred at.
+fn blur9(dir : vec2f, uv : vec2f, spread : f32) -> vec3f {
+  let stepT = dir * srcTexel() * spread;
+  var s = textureSampleLevel(hdrTex, hdrSampler, uv, 0.0).rgb * BLUR_W[0];
+  for (var i = i32(1); i <= 4; i = i + 1) {
+    let o = stepT * f32(i);
+    s = s + (textureSampleLevel(hdrTex, hdrSampler, uv + o, 0.0).rgb
+           + textureSampleLevel(hdrTex, hdrSampler, uv - o, 0.0).rgb) * BLUR_W[i];
+  }
+  return s;
+}
+
+// 8: keep only what is above the cut, keeping the hue, at half resolution.
+@fragment
+fn fsBright(in : FsVSOut) -> @location(0) vec4f {
+  let c = textureSampleLevel(hdrTex, hdrSampler, in.uv, 0.0).rgb;
+  let l = luminance(c);
+  let k = max(l - scene.params2.y, 0.0) / max(l, 1e-4);
+  return vec4f(c * k, 1.0);
+}
+
+// 9 and 10: the two quarter resolution separable blurs.
+@fragment
+fn fsDownH(in : FsVSOut) -> @location(0) vec4f {
+  return vec4f(blur9(vec2f(1.0, 0.0), in.uv, 1.0), 1.0);
+}
+
+@fragment
+fn fsDownV(in : FsVSOut) -> @location(0) vec4f {
+  return vec4f(blur9(vec2f(0.0, 1.0), in.uv, 1.0), 1.0);
+}
+
+// 11 and 12: back up a level with a wider footprint so the halo reaches past the bright core.
+@fragment
+fn fsUpH(in : FsVSOut) -> @location(0) vec4f {
+  return vec4f(blur9(vec2f(1.0, 0.0), in.uv, scene.params2.z), 1.0);
+}
+
+@fragment
+fn fsUpV(in : FsVSOut) -> @location(0) vec4f {
+  return vec4f(blur9(vec2f(0.0, 1.0), in.uv, scene.params2.z), 1.0);
+}
+`;
+AF.SHADERS["composite"] = `// Final pass: ACES tonemap, vignette, film grain, slight cool grade in the shadows.
+// Full screen triangle; the HDR resolve texture is the only input in M2.
+
+@vertex
+fn vsComposite(@builtin(vertex_index) vi : u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  return vec4f(p[vi], 0.0, 1.0);
+}
+
+@fragment
+fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
+  let uv = px.xy / vec2f(1920.0, 1200.0);
+  var col = textureSampleLevel(hdrTex, hdrSampler, uv, 0.0).rgb * scene.params.w;
+  // binding 6 carries the bloom result in the composite bind group (see gpu.bgComposite)
+  let glow = textureSampleLevel(cloudNoise, hdrSampler, uv, 0.0).rgb;
+  col += glow * scene.params2.x * scene.params2.w * scene.params.w;
+
+  let d = distance(uv, vec2f(0.5, 0.5));
+  col *= 1.0 - 0.38 * pow(d * 1.32, 2.4);
+
+  // dither hides the banding of a 8 bit frame buffer without a noise texture
+  let grain = fract(sin(dot(px.xy, vec2f(12.9898, 78.233))) * 43758.5453);
+  col += (grain - 0.5) * 0.012;
+
+  col = acesTonemap(col);
+  col = toSrgb(col);
+  col = mix(col * vec3f(0.96, 0.98, 1.05), col, smoothstep(0.0, 0.55, luminance(col)));
+  return vec4f(col, 1.0);
+}
+`;
 /* ---- src/ns.js ---- */
 (function () {
   'use strict';
   // Shared namespace. Every src/*.js file is one IIFE that hangs its exports off AF,
   // so the build can concatenate all of them into a single classic script without
   // clashing top-level names. Runs once at load time; nothing here is per frame.
-  if (typeof globalThis.AF === 'undefined') globalThis.AF = {
-    SHADERS: {},
-    VERSION: '0.0.0-m0'
-  };
+  if (typeof globalThis.AF === 'undefined') globalThis.AF = {};
+  if (!globalThis.AF.SHADERS) globalThis.AF.SHADERS = {};
+  if (!globalThis.AF.VERSION) globalThis.AF.VERSION = '0.0.0-m2';
   if (typeof module !== 'undefined' && module.exports) module.exports = globalThis.AF;
 })();
 
@@ -73,7 +617,7 @@
   const MAX_PART_INST = 8192;                   // building part instances per frame
   const MAX_ROCK_INST = 2048;                   // terrain rock instances
   const MAX_CLOUD_INST = 512;                   // cloud sea billboard instances
-  const INSTANCE_BYTES = 32;                    // 8 float per instance (pos+scale+quat)
+  const INSTANCE_BYTES = 48;                    // 12 float: posScale + quat + misc (16 B aligned)
 
   // ---- GPU field --------------------------------------------------------------
   const FIELD_VOXELS = NC;                      // 1 visual voxel per logic cell
@@ -154,13 +698,16 @@
   def('selMask', 'Uint8Array', NC, 'logic', 'selection box membership scratch');
 
   // --- E. render proxies (filled once per frame, uploaded with writeBuffer) ----
-  def('itemInst', 'Float32Array', MAX_RENDER_ITEMS * (INSTANCE_BYTES / 4), 'render', 'pos+scale+quat per item');
-  def('partInst', 'Float32Array', MAX_PART_INST * (INSTANCE_BYTES / 4), 'render', 'pos+scale+quat per building part');
+  def('itemInst', 'Float32Array', MAX_RENDER_ITEMS * (INSTANCE_BYTES / 4), 'render', 'pos+quat+misc per item');
+  def('partInst', 'Float32Array', MAX_PART_INST * (INSTANCE_BYTES / 4), 'render', 'pos+quat+misc per building part');
   def('rockInst', 'Float32Array', MAX_ROCK_INST * (INSTANCE_BYTES / 4), 'render', 'terrain rock block');
   def('cloudInst', 'Float32Array', MAX_CLOUD_INST * (INSTANCE_BYTES / 4), 'render', 'cloud sea billboard');
-  // Positions of the previous tick, so a 30 Hz simulation can be interpolated at 180 Hz.
-  // Render group (not state): copying it costs one memcpy per tick, keyframes do not carry it.
-  def('prevPos', 'Float32Array', MAX_RENDER_ITEMS * 3, 'render', 'interpolation source for the item proxies');
+  // Interpolation source for a 30 Hz simulation drawn at up to 180 Hz: one float per lane slot,
+  // i.e. the lane distance of the previous tick. A world position needs (cell, dist) anyway, so
+  // storing dist is cheaper than 3 floats per item and it survives a rewind the same way --
+  // a value further away than one tick of travel (handover, teleport, keyframe load) is snapped
+  // instead of interpolated. Render group, so keyframes do not carry it.
+  def('prevDist', 'Float32Array', NI, 'render', 'previous tick lane distance, interpolated into the item proxies');
 
   // --- F. boot-time world description and measurement rings ---------------------
   def('terrainH', 'Uint8Array', GRID_X * GRID_Y, 'boot', 'terrain surface height per column');
@@ -1313,31 +1860,1597 @@
   if (typeof module !== 'undefined' && module.exports) module.exports = AF.SIM;
 })();
 
+/* ---- src/mesh.js ---- */
+(function () {
+  'use strict';
+  // Hand written linear algebra and procedural geometry (plan sections 8 and 11).
+  //
+  // Everything here runs at boot except the mat4/quat helpers, which only ever write into a
+  // Float32Array the caller owns - the render loop therefore allocates nothing.
+  //
+  // Geometry policy: flat (faceted) normals computed while generating, one combined index
+  // buffer of 0..71 shared by every building part. A part occupies the vertex range
+  // [partBase, partBase + used) and the leftover triangles are collapsed onto the last vertex,
+  // so one drawIndexed renders all building parts.
+  const AF = globalThis.AF;
+
+  // ---- mat4 (column major, right handed, +Z up) --------------------------------
+  function identity(o) {
+    o[0] = 1; o[1] = 0; o[2] = 0; o[3] = 0;
+    o[4] = 0; o[5] = 1; o[6] = 0; o[7] = 0;
+    o[8] = 0; o[9] = 0; o[10] = 1; o[11] = 0;
+    o[12] = 0; o[13] = 0; o[14] = 0; o[15] = 1;
+    return o;
+  }
+
+  function mul(a, b, o) {          // o = a * b (o may not alias a or b)
+    for (let c = 0; c < 4; c++) {
+      const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
+      o[c * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+      o[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+      o[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+      o[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    return o;
+  }
+
+  function perspective(fovyRad, aspect, near, far, o) {
+    const f = 1 / Math.tan(fovyRad * 0.5), nf = 1 / (near - far);
+    identity(o);
+    o[0] = f / aspect; o[5] = f;
+    o[10] = (far + near) * nf; o[11] = -1;
+    o[14] = 2 * far * near * nf; o[15] = 0;
+    return o;
+  }
+
+  function ortho(l, r, b, t, n, f, o) {
+    const lr = 1 / (l - r), bt = 1 / (b - t), nf = 1 / (n - f);
+    identity(o);
+    o[0] = -2 * lr; o[5] = -2 * bt; o[10] = 2 * nf;
+    o[12] = (l + r) * lr; o[13] = (t + b) * bt; o[14] = (f + n) * nf;
+    return o;
+  }
+
+  function lookAt(ex, ey, ez, cx, cy, cz, ux, uy, uz, o) {
+    let zx = ex - cx, zy = ey - cy, zz = ez - cz;
+    let len = Math.sqrt(zx * zx + zy * zy + zz * zz) || 1;
+    zx /= len; zy /= len; zz /= len;
+    let xx = uy * zz - uz * zy, xy = uz * zx - ux * zz, xz = ux * zy - uy * zx;
+    len = Math.sqrt(xx * xx + xy * xy + xz * xz) || 1;
+    xx /= len; xy /= len; xz /= len;
+    const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    o[0] = xx; o[1] = yx; o[2] = zx; o[3] = 0;
+    o[4] = xy; o[5] = yy; o[6] = zy; o[7] = 0;
+    o[8] = xz; o[9] = yz; o[10] = zz; o[11] = 0;
+    o[12] = -(xx * ex + xy * ey + xz * ez);
+    o[13] = -(yx * ex + yy * ey + yz * ez);
+    o[14] = -(zx * ex + zy * ey + zz * ez);
+    o[15] = 1;
+    return o;
+  }
+
+  function invert(m, o) {          // general 4x4 inverse, o may not alias m
+    const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3],
+      a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7],
+      a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11],
+      a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+    const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10,
+      b02 = a00 * a13 - a03 * a10, b03 = a01 * a12 - a02 * a11,
+      b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12,
+      b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30,
+      b08 = a20 * a33 - a23 * a30, b09 = a21 * a32 - a22 * a31,
+      b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (!det) return identity(o);
+    det = 1 / det;
+    o[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+    o[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det;
+    o[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+    o[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det;
+    o[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det;
+    o[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+    o[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det;
+    o[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+    o[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+    o[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det;
+    o[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+    o[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
+    o[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
+    o[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+    o[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
+    o[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+    return o;
+  }
+
+  // ---- quaternion --------------------------------------------------------------
+  function qAxis(ax, ay, az, ang, o) {
+    const len = Math.sqrt(ax * ax + ay * ay + az * az) || 1;
+    const s = Math.sin(ang * 0.5) / len;
+    o[0] = ax * s; o[1] = ay * s; o[2] = az * s; o[3] = Math.cos(ang * 0.5);
+    return o;
+  }
+
+  function qMul(a, b, o) {
+    const ax = a[0], ay = a[1], az = a[2], aw = a[3],
+      bx = b[0], by = b[1], bz = b[2], bw = b[3];
+    o[0] = aw * bx + ax * bw + ay * bz - az * by;
+    o[1] = aw * by - ax * bz + ay * bw + az * bx;
+    o[2] = aw * bz + ax * by - ay * bx + az * bw;
+    o[3] = aw * bw - ax * bx - ay * by - az * bz;
+    return o;
+  }
+
+  // yaw (about +Z) then pitch (about +X) then roll (about +Y), written into a scratch quat.
+  const qT = new Float32Array(4), qT2 = new Float32Array(4);
+  function qEuler(yaw, pitch, roll, o) {
+    qAxis(0, 0, 1, yaw, qT);
+    qAxis(1, 0, 0, pitch, qT2);
+    qMul(qT, qT2, o);
+    if (roll !== 0) {
+      qAxis(0, 1, 0, roll, qT2);
+      qMul(o, qT2, o);
+    }
+    return o;
+  }
+
+  // ---- geometry builder --------------------------------------------------------
+  // Interleaved vertex: pos.xyz, normal.xyz, materialId, aux  (8 float = 32 B)
+  const VERT_FLOATS = 8;
+  const MAX_PART_VERTS = 72;              // 24 triangles, the shared index range
+  const MAX_PARTS = 32;
+
+  function Builder() {
+    this.v = [];                          // boot time only
+    this.count = 0;
+    this.last = 0;
+  }
+
+  // flatShade: the normal is computed from the triangle, so quad order matters (CCW)
+  function tri(b, p0, p1, p2, m, aux) {
+    const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+    const vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const len = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+    nx /= len; ny /= len; nz /= len;
+    const vs = [p0, p1, p2];
+    for (let i = 0; i < 3; i++) {
+      const p = vs[i];
+      b.v.push(p[0], p[1], p[2], m, nx, ny, nz, aux);
+      b.count++;
+      b.last = b.count - 1;
+    }
+  }
+
+  function quad(b, a, c, d, e, m, aux) { tri(b, a, c, d, m, aux); tri(b, a, d, e, m, aux); }
+
+  // axis aligned box centred at (cx,cy,cz); the caller may scale through the instance
+  function box(b, cx, cy, cz, sx, sy, sz, m, aux) {
+    const x0 = cx - sx * 0.5, x1 = cx + sx * 0.5;
+    const y0 = cy - sy * 0.5, y1 = cy + sy * 0.5;
+    const z0 = cz - sz * 0.5, z1 = cz + sz * 0.5;
+    const P = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+      [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]];
+    quad(b, P[4], P[5], P[6], P[7], m, aux);   // +Z top
+    quad(b, P[1], P[0], P[3], P[2], m, aux);   // -Z bottom
+    quad(b, P[1], P[5], P[4], P[0], m, aux);   // -Y
+    quad(b, P[2], P[6], P[7], P[3], m, aux);   // +Y
+    quad(b, P[5], P[1], P[2], P[6], m, aux);   // +X
+    quad(b, P[0], P[4], P[7], P[3], m, aux);   // -X
+  }
+
+  // box with the four top edges cut, reads much better than a plain cube
+  function chamferBox(b, cx, cy, cz, sx, sy, sz, cut, m, aux) {
+    const hx = sx * 0.5, hy = sy * 0.5, z0 = cz - sz * 0.5, z1 = cz + sz * 0.5;
+    const c = Math.min(cut, hx * 0.9, hy * 0.9);
+    const L = [[cx - hx, cy - hy], [cx + hx, cy - hy], [cx + hx, cy + hy], [cx - hx, cy + hy]];
+    const Tin = [[cx - hx + c, cy - hy + c], [cx + hx - c, cy - hy + c],
+      [cx + hx - c, cy + hy - c], [cx - hx + c, cy + hy - c]];
+    for (let i = 0; i < 4; i++) {
+      const j = (i + 1) & 3;
+      quad(b, [L[i][0], L[i][1], z0], [L[j][0], L[j][1], z0],
+        [L[j][0], L[j][1], z1 - c], [L[i][0], L[i][1], z1 - c], m, aux);
+      quad(b, [L[i][0], L[i][1], z1 - c], [L[j][0], L[j][1], z1 - c],
+        [Tin[j][0], Tin[j][1], z1], [Tin[i][0], Tin[i][1], z1], m, aux);
+    }
+    quad(b, Tin[0], Tin[1], Tin[2], Tin[3], m, aux);            // top
+    quad(b, L[1], L[0], L[3], L[2], m, aux);                    // bottom
+  }
+
+  // cylinder around +Z, base at z0, n segments (12 is plenty at this scale)
+  function cylinder(b, cx, cy, z0, h, r, n, m, aux) {
+    for (let i = 0; i < n; i++) {
+      const a0 = i / n * Math.PI * 2, a1 = (i + 1) / n * Math.PI * 2;
+      const x0 = cx + Math.cos(a0) * r, y0 = cy + Math.sin(a0) * r;
+      const x1 = cx + Math.cos(a1) * r, y1 = cy + Math.sin(a1) * r;
+      quad(b, [x0, y0, z0], [x1, y1, z0], [x1, y1, z0 + h], [x0, y0, z0 + h], m, aux);
+      tri(b, [cx, cy, z0], [x1, y1, z0], [x0, y0, z0], m, aux);
+      tri(b, [cx, cy, z0 + h], [x0, y0, z0 + h], [x1, y1, z0 + h], m, aux);
+    }
+  }
+
+  function cone(b, cx, cy, z0, h, r, n, m, aux) {
+    for (let i = 0; i < n; i++) {
+      const a0 = i / n * Math.PI * 2, a1 = (i + 1) / n * Math.PI * 2;
+      tri(b, [cx + Math.cos(a0) * r, cy + Math.sin(a0) * r, z0],
+        [cx + Math.cos(a1) * r, cy + Math.sin(a1) * r, z0], [cx, cy, z0 + h], m, aux);
+    }
+    tri(b, [cx, cy, z0], [cx + r, cy, z0], [cx + Math.cos(2 / n * Math.PI * 2) * r,
+      cy + Math.sin(2 / n * Math.PI * 2) * r, z0], m, aux);
+  }
+
+  function torus(b, cx, cy, cz, R, r, n, k, m, aux) {
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < k; j++) {
+        const a0 = i / n * Math.PI * 2, a1 = (i + 1) / n * Math.PI * 2;
+        const b0 = j / k * Math.PI * 2, b1 = (j + 1) / k * Math.PI * 2;
+        const ring = (a, bb) => [cx + (R + Math.cos(bb) * r) * Math.cos(a),
+          cy + (R + Math.cos(bb) * r) * Math.sin(a), cz + Math.sin(bb) * r];
+        quad(b, ring(a0, b0), ring(a1, b0), ring(a1, b1), ring(a0, b1), m, aux);
+      }
+    }
+  }
+
+  // subdivided icosahedron (order 1 = 42 verts / 80 faces) - too big for a part, used for items
+  function sphere(b, cx, cy, cz, r, m, aux) {
+    const t = (1 + Math.sqrt(5)) / 4;
+    const raw = [[-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t],
+      [0, -1, -t], [0, 1, -t], [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]];
+    const faces = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+      [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+      [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+      [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]];
+    const v = raw.map((p) => {
+      const l = Math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+      return [cx + p[0] / l * r, cy + p[1] / l * r, cz + p[2] / l * r];
+    });
+    for (const f of faces) tri(b, v[f[0]], v[f[1]], v[f[2]], m, aux);
+  }
+
+  function part(b, name, drawFn) {
+    b.count = 0;
+    b.v.length = 0;
+    drawFn(b);
+    return { name: name, v: b.v.slice(), count: b.count };
+  }
+
+  // ---- building parts ----------------------------------------------------------
+  // Every part is baked into the one combined buffer and shares the fixed index range
+  // 0..(MAX_PART_VERTS-1). Unused index slots are collapsed onto the last vertex, which turns
+  // into degenerate triangles the rasteriser drops for free.
+  const PART = {
+    DECK: 0, RAIL: 1, ROLLER: 2, PILLAR: 3, MINE_BASE: 4, DRILL: 5, FURN_BODY: 6,
+    CHIMNEY: 7, MOUTH: 8, COIL: 9, PIPE: 10, PIPE_FLUID: 11, PUMP_BODY: 12, PISTON: 13,
+    RING: 14, CORE: 15, PANE: 16, SPLIT_TOP: 17, MERG_TOP: 18, CHUTE: 19, LIFT_SHAFT: 20,
+    LIFT_CAR: 21, ROCK: 22, ITEM: 23, CLOUD: 24, COUNT: 25
+  };
+  const PART_NAMES = ['deck', 'rail', 'roller', 'pillar', 'mine_base', 'drill', 'furn_body',
+    'chimney', 'mouth', 'coil', 'pipe', 'pipe_fluid', 'pump_body', 'piston', 'ring', 'core',
+    'pane', 'split_top', 'merg_top', 'chute', 'lift_shaft', 'lift_car', 'rock', 'item', 'cloud'];
+
+  // a roller: cylinder about +Y, so it can spin around the belt's sideways axis
+  function roller(b, cx, cy, cz, len, r, n, m) {
+    for (let i = 0; i < n; i++) {
+      const a0 = i / n * Math.PI * 2, a1 = (i + 1) / n * Math.PI * 2;
+      const z0 = cz + Math.cos(a0) * r, y0 = cy + Math.sin(a0) * r;
+      const z1 = cz + Math.cos(a1) * r, y1 = cy + Math.sin(a1) * r;
+      quad(b, [cx, y0, z0], [cx, y1, z1], [cx + len, y1, z1], [cx + len, y0, z0], m, 0);
+    }
+  }
+
+  function makePartSpecs() {
+    const b = new Builder();
+    const specs = [];
+    const add = (id, fn) => { specs.push(part(b, PART_NAMES[id], fn)); };
+
+    add(PART.DECK, (x) => box(x, 0, 0, 0, 0.98, 0.70, 0.08, 0, 0));
+    add(PART.RAIL, (x) => {
+      box(x, 0, -0.36, 0.06, 0.98, 0.06, 0.14, 0, 0);
+      box(x, 0, 0.36, 0.06, 0.98, 0.06, 0.14, 0, 0);
+    });
+    add(PART.ROLLER, (x) => roller(x, -0.14, 0, 0.05, 0.28, 0.055, 6, 0));
+    add(PART.PILLAR, (x) => cylinder(x, 0, 0, -1, 1, 0.09, 6, 0, 0));
+    add(PART.MINE_BASE, (x) => {
+      chamferBox(x, 0, 0, 0.22, 0.86, 0.86, 0.44, 0.12, 0, 0);
+      box(x, 0, 0, 0.52, 0.44, 0.44, 0.18, 0, 0);
+    });
+    add(PART.DRILL, (x) => {
+      cylinder(x, 0, 0, 0.55, 0.34, 0.13, 6, 0, 0);
+      cone(x, 0, 0, 0.89, 0.26, 0.13, 6, 0, 0);
+    });
+    add(PART.FURN_BODY, (x) => {
+      chamferBox(x, 0, 0, 0.30, 0.92, 0.92, 0.60, 0.16, 0, 0);
+      box(x, 0, 0, 0.66, 0.50, 0.50, 0.14, 0, 0);
+    });
+    add(PART.CHIMNEY, (x) => {
+      cylinder(x, 0.26, 0.26, 0.60, 0.46, 0.11, 6, 0, 0);
+      cylinder(x, 0.26, 0.26, 1.06, 0.06, 0.15, 6, 0, 0);
+    });
+    add(PART.MOUTH, (x) => box(x, 0, -0.47, 0.24, 0.42, 0.06, 0.30, 0, 1));
+    add(PART.COIL, (x) => torus(x, 0, 0, 0.62, 0.26, 0.07, 6, 3, 0, 0));
+    add(PART.PIPE, (x) => {
+      const n = 8;
+      for (let i = 0; i < n; i++) {
+        const a0 = i / n * Math.PI * 2, a1 = (i + 1) / n * Math.PI * 2;
+        quad(x, [Math.cos(a0) * 0.17, Math.sin(a0) * 0.17, -0.5],
+          [Math.cos(a1) * 0.17, Math.sin(a1) * 0.17, -0.5],
+          [Math.cos(a1) * 0.17, Math.sin(a1) * 0.17, 0.5],
+          [Math.cos(a0) * 0.17, Math.sin(a0) * 0.17, 0.5], 0, 0);
+      }
+    });
+    add(PART.PIPE_FLUID, (x) => cylinder(x, 0, 0, -0.5, 1, 0.10, 6, 0, 1));
+    add(PART.PUMP_BODY, (x) => {
+      chamferBox(x, 0, 0, 0.18, 0.80, 0.80, 0.36, 0.10, 0, 0);
+      box(x, 0, 0, 0.44, 0.34, 0.34, 0.22, 0, 0);
+    });
+    add(PART.PISTON, (x) => cylinder(x, 0, 0, 0.5, 0.30, 0.09, 6, 0, 0));
+    add(PART.RING, (x) => torus(x, 0, 0, 0.78, 0.40, 0.10, 6, 3, 0, 0));
+    add(PART.CORE, (x) => sphere(x, 0, 0, 0.78, 0.24, 0, 1));
+    add(PART.PANE, (x) => quad(x, [-0.34, -0.34, 0], [0.34, -0.34, 0],
+      [0.34, 0.34, 0], [-0.34, 0.34, 0], 0, 1));
+    add(PART.SPLIT_TOP, (x) => {
+      box(x, 0, 0, 0.14, 0.50, 0.50, 0.16, 0, 0);
+      box(x, 0.18, 0, 0.26, 0.24, 0.24, 0.10, 0, 0);
+    });
+    add(PART.MERG_TOP, (x) => box(x, 0, 0, 0.14, 0.54, 0.54, 0.16, 0, 0));
+    add(PART.CHUTE, (x) => {
+      box(x, 0, -0.36, 0.10, 0.86, 0.08, 0.20, 0, 0);
+      box(x, 0, 0.36, 0.10, 0.86, 0.08, 0.20, 0, 0);
+      box(x, -0.36, 0, 0.10, 0.08, 0.86, 0.20, 0, 0);
+    });
+    add(PART.LIFT_SHAFT, (x) => box(x, 0, 0, 0.5, 0.30, 0.30, 1.0, 0, 0));
+    add(PART.LIFT_CAR, (x) => box(x, 0, 0, 0, 0.62, 0.62, 0.10, 0, 0));
+    add(PART.ROCK, (x) => box(x, 0, 0, 0, 1, 1, 1, 0, 0));
+    add(PART.ITEM, (x) => sphere(x, 0, 0, 0, 0.16, 0, 0));
+    add(PART.CLOUD, (x) => quad(x, [-0.5, -0.5, 0], [0.5, -0.5, 0], [0.5, 0.5, 0], [-0.5, 0.5, 0], 0, 1));
+    return specs;
+  }
+
+  // Combined geometry: MAX_PART_VERTS slots per part, degenerate leftovers after each part.
+  function buildCombined(specs) {
+    let maxV = 0;
+    for (const s of specs) if (s.count > maxV) maxV = s.count;
+    const stride = Math.ceil(maxV / 3) * 3;
+    const total = stride * specs.length;
+    const data = new Float32Array(total * VERT_FLOATS);
+    const base = new Int32Array(specs.length);
+    for (let p = 0; p < specs.length; p++) {
+      const s = specs[p], off = p * stride;
+      base[p] = off;
+      for (let i = 0; i < s.count; i++) {
+        for (let k = 0; k < VERT_FLOATS; k++) {
+          data[(off + i) * VERT_FLOATS + k] = s.v[i * VERT_FLOATS + k];
+        }
+      }
+      // collapse the padding triangles onto the last real vertex
+      const lv = s.count - 1;
+      for (let i = s.count; i < stride; i++) {
+        for (let k = 0; k < VERT_FLOATS; k++) {
+          data[(off + i) * VERT_FLOATS + k] = s.v[lv * VERT_FLOATS + k];
+        }
+      }
+    }
+    const index = new Uint16Array(stride);
+    for (let i = 0; i < stride; i++) index[i] = i;
+    return { data: data, index: index, base: base, stride: stride, parts: specs.length };
+  }
+
+  // ---- building -> part list ---------------------------------------------------
+  // One entry per part instance, eight floats: part, material, offset xyz, scale xyz.
+  // A part whose axis has to follow the belt rotation is marked by its own entry: rotFlag is
+  // encoded by using a negative material id +1 (see render.js, which reads it without branching).
+  const ENTRY = 8;
+  const PER_KIND = 8;               // max parts a single building can expand to
+  function buildPartLists() {
+    const K = AF.DEFS.K;
+    const table = new Float32Array(16 * PER_KIND * ENTRY);
+    const count = new Int32Array(16);
+    const put = (kind, part, mat, ox, oy, oz, sx, sy, sz) => {
+      const i = (kind * PER_KIND + count[kind]) * ENTRY;
+      table[i] = part; table[i + 1] = mat; table[i + 2] = ox; table[i + 3] = oy;
+      table[i + 4] = oz; table[i + 5] = sx; table[i + 6] = sy; table[i + 7] = sz;
+      count[kind]++;
+    };
+    const BELT_PARTS = (kind, rollers) => {
+      put(kind, PART.DECK, 2, 0, 0, 0.05, 1, 1, 1);
+      put(kind, PART.RAIL, 0, 0, 0, 0.05, 1, 1, 1);
+      if (rollers) {
+        put(kind, PART.ROLLER, 1, -0.37, 0, 0.05, 1, 1, 1);
+        put(kind, PART.ROLLER, 1, -0.12, 0, 0.05, 1, 1, 1);
+        put(kind, PART.ROLLER, 1, 0.13, 0, 0.05, 1, 1, 1);
+        put(kind, PART.ROLLER, 1, 0.38, 0, 0.05, 1, 1, 1);
+      }
+    };
+    BELT_PARTS(K.BELT, true);
+    BELT_PARTS(K.RAMP, true);
+    BELT_PARTS(K.BELT_EL, true);
+    put(K.BELT_EL, PART.PILLAR, 0, 0, 0, 0.05, 1, 1, 1);
+    put(K.SPLITTER, PART.DECK, 2, 0, 0, 0.05, 1, 1, 1);
+    put(K.SPLITTER, PART.SPLIT_TOP, 0, 0, 0, 0.05, 1, 1, 1);
+    put(K.MERGER, PART.DECK, 2, 0, 0, 0.05, 1, 1, 1);
+    put(K.MERGER, PART.MERG_TOP, 0, 0, 0, 0.05, 1, 1, 1);
+    put(K.CHUTE, PART.CHUTE, 0, 0, 0, 0.10, 1, 1, 1);
+    put(K.LIFT, PART.LIFT_SHAFT, 0, 0, 0, 0.5, 1, 1, 1);
+    put(K.LIFT, PART.LIFT_CAR, 1, 0, 0, 0, 1, 1, 1);
+    put(K.MINE, PART.MINE_BASE, 0, 0, 0, 0, 1, 1, 1);
+    put(K.MINE, PART.DRILL, 3, 0, 0, 0, 1, 1, 1);
+    put(K.FURNACE, PART.FURN_BODY, 11, 0, 0, 0, 1, 1, 1);
+    put(K.FURNACE, PART.CHIMNEY, 1, 0, 0, 0, 1, 1, 1);
+    put(K.FURNACE, PART.MOUTH, 7, 0, 0, 0, 1, 1, 1);
+    put(K.FORGE, PART.FURN_BODY, 12, 0, 0, 0, 1, 1, 1);
+    put(K.FORGE, PART.COIL, 3, 0, 0, 0, 1, 1, 1);
+    put(K.FORGE, PART.MOUTH, 8, 0, 0, 0, 1, 1, 1);
+    put(K.PIPE, PART.PIPE, 10, 0, 0, 0.5, 1, 1, 1);
+    put(K.PIPE, PART.PIPE_FLUID, 9, 0, 0, 0.5, 1, 1, 1);
+    put(K.PUMP, PART.PUMP_BODY, 0, 0, 0, 0, 1, 1, 1);
+    put(K.PUMP, PART.PISTON, 3, 0, 0, 0, 1, 1, 1);
+    // The ring and the core are authored with their centre well above the part origin, so both
+    // buildings need a housing under them or they float in the air on their own.
+    put(K.REACTOR, PART.MINE_BASE, 11, 0, 0, -0.16, 1.20, 1.20, 0.80);
+    put(K.REACTOR, PART.MINE_BASE, 1, 0, 0, -0.16, 0.55, 0.55, 1.80);
+    put(K.REACTOR, PART.RING, 0, 0, 0, -0.10, 1.20, 1.20, 1.20);
+    put(K.REACTOR, PART.CORE, 13, 0, 0, -0.10, 1.20, 1.20, 1.20);
+    // pane and ring are authored around the part origin (the pane) and 0.78 above it (the ring),
+    // so the column under them has to be tall enough to actually reach the halo
+    put(K.PORTAL, PART.MINE_BASE, 11, 0, 0, -0.50, 0.75, 0.75, 1.90);
+    put(K.PORTAL, PART.RING, 3, 0, 0, -0.30, 1.30, 1.30, 1.30);
+    put(K.PORTAL, PART.PANE, 14, 0, 0, 0.71, 1.30, 1.30, 1.30);
+    return { table: table, count: count, entry: ENTRY, perKind: PER_KIND };
+  }
+
+  // ---- floating island surface -------------------------------------------------
+  // One box voxel per (x, y, z < terrainH); only faces that touch air are emitted, so the island
+  // is a watertight shell rather than a pile of cubes. Every lattice corner is displaced by a
+  // smooth function of its own integer position, which keeps corners shared by several faces
+  // identical (no cracks) while still reading as hand hewn rock.
+  // Materials: 5 grass on the deck, 4 rock on the cliffs, 11 pale stone on the underside.
+  const ISLAND_TOP = 5, ISLAND_SIDE = 4, ISLAND_BOTTOM = 11;
+  function buildIsland(terrainH, gx, gy, perm) {
+    const b = new Builder();
+    const solid = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < gx && y < gy &&
+      z < terrainH[y * gx + x];
+    const wob = (i, j, k) => perlin2(perm, i * 0.31 + k * 7.13, j * 0.29 - k * 3.71);
+    const A = [0, 0, 0], B = [0, 0, 0], C = [0, 0, 0], E = [0, 0, 0];
+    const corner = (x, y, z, o) => {
+      o[0] = x + wob(y + 3.7, z + 11.1, x) * 0.20;
+      o[1] = y + wob(x + 17.3, z + 23.9, y) * 0.20;
+      // the deck may only dip, so a building placed on z = terrainH is never buried
+      o[2] = z === 0 ? 0 : z - Math.abs(wob(x + 41.7, y + 53.1, z)) * 0.24;
+      return o;
+    };
+    for (let y = 0; y < gy; y++) {
+      for (let x = 0; x < gx; x++) {
+        const h = terrainH[y * gx + x];
+        for (let z = 0; z < h; z++) {
+          if (z + 1 >= h) {                            // deck
+            corner(x, y, z + 1, A); corner(x + 1, y, z + 1, B);
+            corner(x + 1, y + 1, z + 1, C); corner(x, y + 1, z + 1, E);
+            quad(b, A, B, C, E, ISLAND_TOP, 0.55);
+          }
+          if (z === 0) {                               // underside, seen from the cloud sea
+            corner(x, y, z, A); corner(x + 1, y, z, B);
+            corner(x + 1, y + 1, z, C); corner(x, y + 1, z, E);
+            quad(b, A, E, C, B, ISLAND_BOTTOM, 0.9);
+          }
+          const d = h - z;                             // how deep this face sits under the deck
+          if (!solid(x + 1, y, z)) {                   // +X
+            corner(x + 1, y, z, A); corner(x + 1, y + 1, z, B);
+            corner(x + 1, y + 1, z + 1, C); corner(x + 1, y, z + 1, E);
+            quad(b, A, B, C, E, ISLAND_SIDE, d);
+          }
+          if (!solid(x - 1, y, z)) {                   // -X
+            corner(x, y, z, A); corner(x, y, z + 1, B);
+            corner(x, y + 1, z + 1, C); corner(x, y + 1, z, E);
+            quad(b, A, B, C, E, ISLAND_SIDE, d);
+          }
+          if (!solid(x, y + 1, z)) {                   // +Y
+            corner(x + 1, y + 1, z, A); corner(x, y + 1, z, B);
+            corner(x, y + 1, z + 1, C); corner(x + 1, y + 1, z + 1, E);
+            quad(b, A, B, C, E, ISLAND_SIDE, d);
+          }
+          if (!solid(x, y - 1, z)) {                   // -Y
+            corner(x, y, z, A); corner(x + 1, y, z, B);
+            corner(x + 1, y, z + 1, C); corner(x, y, z + 1, E);
+            quad(b, A, B, C, E, ISLAND_SIDE, d);
+          }
+        }
+      }
+    }
+    return { data: new Float32Array(b.v), count: b.count };
+  }
+
+  // ---- procedural noise (self contained, seeded) -------------------------------
+  // One 512 entry permutation in noisePerm; 2D fbm for the textures, 3D value noise for the
+  // rock displacement in the vertex shader (shaders reimplement the same grad function).
+  function makePerm(seed, out) {
+    let s = (seed | 0) || 1;
+    const p = new Int32Array(256);
+    for (let i = 0; i < 256; i++) p[i] = i;
+    for (let i = 255; i > 0; i--) {
+      s ^= s << 13; s |= 0; s ^= s >>> 17; s ^= s << 5; s |= 0;
+      const j = ((s >>> 0) % (i + 1));
+      const t = p[i]; p[i] = p[j]; p[j] = t;
+    }
+    for (let i = 0; i < 512; i++) out[i] = p[i & 255];
+    return out;
+  }
+
+  function fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+  function grad2(h, x, y) {
+    switch (h & 7) {
+      case 0: return x + y; case 1: return -x + y; case 2: return x - y; case 3: return -x - y;
+      case 4: return x; case 5: return -x; case 6: return y; default: return -y;
+    }
+  }
+  function perlin2(perm, x, y) {
+    const xi = Math.floor(x) & 255, yi = Math.floor(y) & 255;
+    const xf = x - Math.floor(x), yf = y - Math.floor(y);
+    const u = fade(xf), v = fade(yf);
+    const aa = perm[perm[xi] + yi], ab = perm[perm[xi] + yi + 1];
+    const ba = perm[perm[xi + 1] + yi], bb = perm[perm[xi + 1] + yi + 1];
+    const x1 = grad2(aa, xf, yf) + u * (grad2(ba, xf - 1, yf) - grad2(aa, xf, yf));
+    const x2 = grad2(ab, xf, yf - 1) + u * (grad2(bb, xf - 1, yf - 1) - grad2(ab, xf, yf - 1));
+    return x1 + v * (x2 - x1);
+  }
+  function fbm2(perm, x, y, oct, gain, lac) {
+    let sum = 0, amp = 1, freq = 1, norm = 0;
+    for (let i = 0; i < oct; i++) {
+      sum += perlin2(perm, x * freq, y * freq) * amp;
+      norm += amp; amp *= gain; freq *= lac;
+    }
+    return sum / norm;
+  }
+
+  // ---- procedural textures (r8unorm, generated at boot) ------------------------
+  function genTextures(seed) {
+    const perm = makePerm(seed, new Uint8Array(512));
+    const out = [];
+    const bake = (name, size, fn) => {
+      const data = new Uint8Array(size * size);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          data[y * size + x] = Math.max(0, Math.min(255, (fn(x / size, y / size) * 255) | 0));
+        }
+      }
+      out.push({ name: name, size: size, data: data });
+    };
+    bake('rockNoise', 256, (u, v) => 0.5 + 0.5 * fbm2(perm, u * 6, v * 6, 4, 0.5, 2.1));
+    bake('cloudNoise', 256, (u, v) => Math.pow(Math.max(0, 0.55 + 0.6 * fbm2(perm, u * 4 + 11, v * 4 - 3, 5, 0.55, 2.0)), 1.6));
+    bake('detailNoise', 128, (u, v) => 0.5 + 0.5 * fbm2(perm, u * 18 - 5, v * 18 + 7, 3, 0.5, 2.0));
+    // rockNormal: derivatives of rockNoise, packed as (nx*0.5+0.5) in R, (ny*0.5+0.5) in G
+    const rn = new Uint8Array(128 * 128 * 2);
+    const h = (x, y) => fbm2(perm, x / 128 * 6, y / 128 * 6, 4, 0.5, 2.1);
+    for (let y = 0; y < 128; y++) {
+      for (let x = 0; x < 128; x++) {
+        const dx = h((x + 1) & 127, y) - h((x + 127) & 127, y);
+        const dy = h(x, (y + 1) & 127) - h(x, (y + 127) & 127);
+        rn[(y * 128 + x) * 2] = (128 - dx * 220) | 0;
+        rn[(y * 128 + x) * 2 + 1] = (128 - dy * 220) | 0;
+      }
+    }
+    out.push({ name: 'rockNormal', size: 128, data: rn, rg: true });
+    return { perm: perm, list: out };
+  }
+
+  // ---- material palette (index used by the instance, 16 entries) ---------------
+  // albedo rgb, roughness | metal, emissive, emissive gain, useRockDetail
+  const MATERIALS = [
+    [0.42, 0.45, 0.50, 0.42, 0.85, 0.00, 1.0, 0],   // 0 steel
+    [0.18, 0.20, 0.24, 0.55, 0.80, 0.00, 1.0, 0],   // 1 dark steel
+    [0.10, 0.11, 0.13, 0.85, 0.00, 0.00, 1.0, 1],   // 2 belt rubber
+    [0.72, 0.53, 0.24, 0.30, 1.00, 0.00, 1.0, 0],   // 3 brass
+    [0.36, 0.33, 0.30, 0.95, 0.00, 0.00, 1.0, 1],   // 4 rock
+    [0.26, 0.44, 0.24, 0.90, 0.00, 0.00, 1.0, 1],   // 5 grass
+    [0.55, 0.35, 0.16, 0.60, 0.20, 0.25, 1.0, 1],   // 6 ore
+    [1.00, 0.45, 0.12, 0.50, 0.10, 3.00, 1.0, 0],   // 7 furnace mouth (gain x temp)
+    [0.35, 0.85, 1.00, 0.25, 0.00, 2.20, 1.0, 0],   // 8 aether glow
+    [0.45, 0.75, 0.95, 0.15, 0.00, 1.20, 1.0, 0],   // 9 water column
+    [0.55, 0.80, 0.95, 0.12, 0.00, 0.25, 1.0, 0],   // 10 glass pipe
+    [0.55, 0.55, 0.52, 0.90, 0.00, 0.00, 1.0, 1],   // 11 concrete
+    [0.62, 0.32, 0.22, 0.45, 1.00, 0.00, 1.0, 0],   // 12 copper
+    [0.55, 0.95, 1.00, 0.20, 0.00, 4.00, 1.0, 0],   // 13 reactor core
+    [0.45, 0.90, 1.00, 0.10, 0.00, 3.00, 1.0, 0],   // 14 portal pane
+    [0.45, 1.00, 0.60, 0.35, 0.00, 1.20, 1.0, 0]    // 15 marker
+  ];
+
+  const MESH = {
+    identity: identity, mul: mul, perspective: perspective, ortho: ortho, lookAt: lookAt,
+    invert: invert, qAxis: qAxis, qMul: qMul, qEuler: qEuler,
+    Builder: Builder, box: box, chamferBox: chamferBox, cylinder: cylinder, cone: cone,
+    torus: torus, sphere: sphere, quad: quad, tri: tri, part: part, roller: roller,
+    PART: PART, PART_NAMES: PART_NAMES, makePartSpecs: makePartSpecs,
+    buildCombined: buildCombined, buildPartLists: buildPartLists,
+    buildIsland: buildIsland,
+    makePerm: makePerm, perlin2: perlin2, fbm2: fbm2, genTextures: genTextures,
+    MATERIALS: MATERIALS,
+    VERT_FLOATS: VERT_FLOATS, MAX_PART_VERTS: MAX_PART_VERTS, MAX_PARTS: MAX_PARTS
+  };
+  AF.MESH = MESH;
+  if (typeof module !== 'undefined' && module.exports) module.exports = MESH;
+})();
+
+/* ---- src/camera.js ---- */
+(function () {
+  'use strict';
+  // 3D orbit camera (plan section 10): right drag orbits, middle drag pans, wheel zooms.
+  // The smoothed values only ever affect rendering, never the simulation state.
+  const AF = globalThis.AF, M = AF.MESH;
+  const DEG = Math.PI / 180;
+  const FOV = 48 * DEG, NEAR = 0.5, FAR = 400;
+
+  function create() {
+    const cam = {
+      yaw: 128, pitch: 34, dist: 34, tx: 16, ty: 16, tz: 3,
+      sYaw: 128, sPitch: 34, sDist: 34, sTx: 16, sTy: 16,
+      frozen: false,
+      eye: new Float32Array(3),
+      right: new Float32Array(3), up: new Float32Array(3),
+      fwd: new Float32Array(3),
+      view: new Float32Array(16), proj: new Float32Array(16),
+      viewProj: new Float32Array(16), invViewProj: new Float32Array(16),
+      sunDir: new Float32Array(3),
+      sunView: new Float32Array(16), sunProj: new Float32Array(16),
+      sunViewProj: new Float32Array(16), tmp: new Float32Array(16),
+      sunYaw: 132, sunPitch: 34, sunSpan: 26
+    };
+    return cam;
+  }
+
+  function orbit(cam, dx, dy) {
+    if (cam.frozen) return;
+    cam.yaw -= dx * 0.30;
+    cam.pitch = Math.max(12, Math.min(85, cam.pitch - dy * 0.30));
+  }
+
+  function pan(cam, dx, dy) {
+    if (cam.frozen) return;
+    const k = cam.dist * 0.0016;
+    // pan in the view plane: right and the horizontal forward direction
+    const ry = Math.cos(-cam.yaw * DEG), rx = Math.sin(-cam.yaw * DEG);
+    cam.tx -= (dx * ry - dy * rx) * k;
+    cam.ty -= (dx * rx + dy * ry) * k;
+  }
+
+  function zoom(cam, steps) {
+    if (cam.frozen) return;
+    cam.dist = Math.max(8, Math.min(90, cam.dist * Math.pow(1.12, steps)));
+  }
+
+  function freeze(cam, yaw, pitch, dist, tx, ty) {
+    cam.yaw = yaw; cam.pitch = pitch; cam.dist = dist;
+    cam.tx = tx; cam.ty = ty;
+    cam.sYaw = yaw; cam.sPitch = pitch; cam.sDist = dist; cam.sTx = tx; cam.sTy = ty;
+    cam.frozen = true;
+    update(cam, 1);
+  }
+
+  // dt in seconds; tau = 90 ms exponential smoothing, skipped entirely when frozen
+  function update(cam, dt) {
+    if (!cam.frozen) {
+      const a = 1 - Math.exp(-dt / 0.09);
+      cam.sYaw += (cam.yaw - cam.sYaw) * a;
+      cam.sPitch += (cam.pitch - cam.sPitch) * a;
+      cam.sDist += (cam.dist - cam.sDist) * a;
+      cam.sTx += (cam.tx - cam.sTx) * a;
+      cam.sTy += (cam.ty - cam.sTy) * a;
+    }
+    const yaw = cam.sYaw * DEG, pitch = cam.sPitch * DEG, d = cam.sDist;
+    const cp = Math.cos(pitch);
+    cam.fwd[0] = -cp * Math.cos(yaw); cam.fwd[1] = -cp * Math.sin(yaw); cam.fwd[2] = -Math.sin(pitch);
+    cam.eye[0] = cam.sTx - cam.fwd[0] * d;
+    cam.eye[1] = cam.sTy - cam.fwd[1] * d;
+    cam.eye[2] = cam.tz - cam.fwd[2] * d;
+    // right = fwd x worldUp, up = right x fwd
+    cam.right[0] = cam.fwd[1]; cam.right[1] = -cam.fwd[0]; cam.right[2] = 0;
+    let len = Math.hypot(cam.right[0], cam.right[1]) || 1;
+    cam.right[0] /= len; cam.right[1] /= len;
+    cam.up[0] = cam.right[1] * cam.fwd[2] - 0 * cam.fwd[1];
+    cam.up[1] = 0 * cam.fwd[0] - cam.right[0] * cam.fwd[2];
+    cam.up[2] = cam.right[0] * cam.fwd[1] - cam.right[1] * cam.fwd[0];
+    len = Math.hypot(cam.up[0], cam.up[1], cam.up[2]) || 1;
+    cam.up[0] /= len; cam.up[1] /= len; cam.up[2] /= len;
+
+    M.lookAt(cam.eye[0], cam.eye[1], cam.eye[2], cam.sTx, cam.sTy, cam.tz, 0, 0, 1, cam.view);
+    M.perspective(FOV, 1920 / 1200, NEAR, FAR, cam.proj);
+    M.mul(cam.proj, cam.view, cam.viewProj);
+    M.invert(cam.viewProj, cam.invViewProj);
+
+    // sun: fixed direction, orthographic box centred on the island, texel snapped
+    const sy = cam.sunYaw * DEG, sp = cam.sunPitch * DEG;
+    cam.sunDir[0] = Math.cos(sp) * Math.cos(sy);
+    cam.sunDir[1] = Math.cos(sp) * Math.sin(sy);
+    cam.sunDir[2] = Math.sin(sp);
+    const cx = 16, cy = 16, cz = 3, R = cam.sunSpan;   // texel snapped below so shadows do not crawl
+    M.ortho(-R, R, -R, R, 1, 140, cam.sunProj);
+    M.lookAt(cx + cam.sunDir[0] * 70, cy + cam.sunDir[1] * 70, cz + cam.sunDir[2] * 70,
+      cx, cy, cz, 0, 0, 1, cam.sunView);
+    M.mul(cam.sunProj, cam.sunView, cam.sunViewProj);
+    const texel = (2 * R) / 2048;
+    for (let i = 0; i < 3; i++) cam.sunViewProj[i + 12] = Math.round(cam.sunViewProj[i + 12] / texel) * texel;
+    return cam;
+  }
+
+  const CAMERA = {
+    create: create, update: update, orbit: orbit, pan: pan, zoom: zoom, freeze: freeze,
+    FOV: FOV, NEAR: NEAR, FAR: FAR
+  };
+  AF.CAMERA = CAMERA;
+  if (typeof module !== 'undefined' && module.exports) module.exports = CAMERA;
+})();
+
+/* ---- src/raycast.js ---- */
+(function () {
+  'use strict';
+  // 3D DDA (Amanatides & Woo) over the 32 x 32 x 8 build volume (plan section 9).
+  // A hit reports the solid voxel and the empty voxel in front of it, which is where a new
+  // building goes - so ground, cliff side, roof top and an elevated belt all come out of the
+  // same loop. Results land in a module level Int32Array: nothing is allocated per pick.
+  const AF = globalThis.AF, L = AF.LAYOUT, D = AF.DEFS;
+  const GX = L.GRID_X, GY = L.GRID_Y, GZ = L.GRID_Z;
+
+  // x, y, z of the hit voxel, the placement cell, face axis, face sign, valid, hit kind
+  const pickOut = new Int32Array(9);
+
+  // Screen -> world ray. ndcX/ndcY in [-1,1] (y up), written into ray (6 floats).
+  function makeRay(cam, ndcX, ndcY, ray) {
+    const m = cam.invViewProj;
+    // near point
+    let x = ndcX, y = ndcY, z = 0.0, w = 1;
+    let px = m[0] * x + m[4] * y + m[8] * z + m[12] * w;
+    let py = m[1] * x + m[5] * y + m[9] * z + m[13] * w;
+    let pz = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
+    let pw = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+    const nx = px / pw, ny = py / pw, nz = pz / pw;
+    let dx = nx - cam.eye[0], dy = ny - cam.eye[1], dz = nz - cam.eye[2];
+    const len = Math.hypot(dx, dy, dz) || 1;
+    ray[0] = cam.eye[0]; ray[1] = cam.eye[1]; ray[2] = cam.eye[2];
+    ray[3] = dx / len; ray[4] = dy / len; ray[5] = dz / len;
+    return ray;
+  }
+
+  // A voxel is solid for picking when it is rock (z < terrainH) or holds a building.
+  function solid(s, x, y, z) {
+    if (x < 0 || y < 0 || z < 0 || x >= GX || y >= GY || z >= GZ) return 0;
+    const col = y * GX + x;
+    if (z < s.terrainH[col]) return 1;
+    // cell index is x + GX*y + GX*GY*z, and col already contains x
+    return (s.cellKind[col + L.GRID_X * GY * z] & 15) !== 0 ? 2 : 0;
+  }
+
+  // Marches the ray and fills pickOut. Returns pickOut.
+  // The camera normally sits outside the 32 x 32 x 8 build volume, so the loop first clips the
+  // ray against that box and starts marching where the ray enters it. Stopping on "voxel outside
+  // the volume" instead would reject every pick the moment the camera pulled back.
+  function pick(s, ray) {
+    pickOut[8] = 0;
+    const ox = ray[0], oy = ray[1], oz = ray[2];
+    const dxr = ray[3], dyr = ray[4], dzr = ray[5];
+    let tEnter = 0, tExit = 1e30, outside = 0;
+    for (let a = 0; a < 3; a++) {
+      const ori = a === 0 ? ox : a === 1 ? oy : oz;
+      const dr = a === 0 ? dxr : a === 1 ? dyr : dzr;
+      const hi = a === 0 ? GX : a === 1 ? GY : GZ;
+      if (dr > -1e-9 && dr < 1e-9) { if (ori < 0 || ori > hi) outside = 1; continue; }
+      let t0 = -ori / dr, t1 = (hi - ori) / dr;
+      if (t0 > t1) { const sw = t0; t0 = t1; t1 = sw; }
+      if (t0 > tEnter) tEnter = t0;
+      if (t1 < tExit) tExit = t1;
+    }
+    if (outside || tExit <= tEnter) return pickOut;
+    const tIn = tEnter + 1e-4;
+    let ix = Math.floor(ox + dxr * tIn), iy = Math.floor(oy + dyr * tIn), iz = Math.floor(oz + dzr * tIn);
+    const sx = ray[3] > 0 ? 1 : -1, sy = ray[4] > 0 ? 1 : -1, sz = ray[5] > 0 ? 1 : -1;
+    const dx = ray[3] !== 0 ? Math.abs(1 / ray[3]) : 1e30;
+    const dy = ray[4] !== 0 ? Math.abs(1 / ray[4]) : 1e30;
+    const dz = ray[5] !== 0 ? Math.abs(1 / ray[5]) : 1e30;
+    let tx = ray[3] !== 0 ? (sx > 0 ? (ix + 1 - ox) : (ox - ix)) * dx : 1e30;
+    let ty = ray[4] !== 0 ? (sy > 0 ? (iy + 1 - oy) : (oy - iy)) * dy : 1e30;
+    let tz = ray[5] !== 0 ? (sz > 0 ? (iz + 1 - oz) : (oz - iz)) * dz : 1e30;
+    let axis = 0, sign = 0;
+    const maxSteps = GX + GY + GZ + 6;
+    let px = ix, py = iy, pz = iz;
+    for (let i = 0; i < maxSteps; i++) {
+      const k = solid(s, ix, iy, iz);
+      if (k !== 0) {
+        pickOut[0] = ix; pickOut[1] = iy; pickOut[2] = iz;
+        pickOut[3] = px; pickOut[4] = py; pickOut[5] = pz;
+        pickOut[6] = axis; pickOut[7] = sign;
+        pickOut[8] = k;
+        return pickOut;
+      }
+      px = ix; py = iy; pz = iz;
+      let advanced = tExit + 1;
+      if (tx < ty && tx < tz) { ix += sx; axis = 0; sign = -sx; advanced = tx; tx += dx; }
+      else if (ty < tz) { iy += sy; axis = 1; sign = -sy; advanced = ty; ty += dy; }
+      else { iz += sz; axis = 2; sign = -sz; advanced = tz; tz += dz; }
+      if (advanced > tExit) break;               // ray has left the build volume
+    }
+    return pickOut;
+  }
+
+  const RAYCAST = { pickOut: pickOut, makeRay: makeRay, pick: pick, solid: solid };
+  AF.RAYCAST = RAYCAST;
+  if (typeof module !== 'undefined' && module.exports) module.exports = RAYCAST;
+})();
+
+/* ---- src/gpu.js ---- */
+(function () {
+  'use strict';
+  // WebGPU resources: device, buffers, textures, samplers, pipelines, bind groups.
+  // Everything is created here, once, at boot; the frame loop only mutates the preallocated
+  // pass descriptors (plan section 8).
+  const AF = globalThis.AF, L = AF.LAYOUT, M = AF.MESH;
+  const W = 1920, H = 1200, SAMPLES = 4, SHADOW = 2048;
+
+  // Wraps a render pass encoder so every draw family call is counted (R03). The wrapper object
+  // itself is reused: beginRenderPass swaps the inner pass it forwards to.
+  function makeCounter() {
+    const c = { total: 0, frame: 0, frames: 0, min: 0, max: 0, byPass: {}, current: '' };
+    c.begin = function (name, pass) { c.current = name; c.inner = pass; return c; };
+    c.draw = function (vc, ic, first, base) {
+      c.total++; c.frame++; c.byPass[c.current] = (c.byPass[c.current] || 0) + 1;
+      c.inner.draw(vc, ic, first, base);
+    };
+    c.drawIndexed = function (ic, inst, first, base, vi) {
+      c.total++; c.frame++; c.byPass[c.current] = (c.byPass[c.current] || 0) + 1;
+      c.inner.drawIndexed(ic, inst, first, base, vi);
+    };
+    c.end = function () { c.inner.end(); };
+    // close() runs once per frame so R03 can assert on the worst frame, not an average
+    c.close = function () {
+      c.frames++;
+      if (c.min === 0 || c.frame < c.min) c.min = c.frame;
+      if (c.frame > c.max) c.max = c.frame;
+    };
+    c.reset = function () {
+      c.total = 0; c.frames = 0; c.min = 0; c.max = 0;
+      for (const k in c.byPass) delete c.byPass[k];
+    };
+    return c;
+  }
+
+  function shader(name) {
+    return AF.SHADERS.common + '\n' + AF.SHADERS[name];
+  }
+
+  const instanceLayout = {
+    arrayStride: L.INSTANCE_BYTES,
+    stepMode: 'instance',
+    attributes: [
+      { shaderLocation: 4, offset: 0, format: 'float32x4' },
+      { shaderLocation: 5, offset: 16, format: 'float32x4' },
+      { shaderLocation: 6, offset: 32, format: 'float32x4' }
+    ]
+  };
+
+  async function create(canvas) {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('no WebGPU adapter');
+    const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
+    const device = await adapter.requestDevice({
+      requiredLimits: {
+        maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+        maxVertexAttributes: 8
+      }
+    });
+    const ctx = canvas.getContext('webgpu');
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device: device, format: format, alphaMode: 'opaque' });
+    const gpu = { device: device, adapter: adapter, ctx: ctx, format: format, info: info, draws: makeCounter(), errors: [] };
+    device.onuncapturederror = (e) => {
+      if (gpu.errors.length < 8) gpu.errors.push((e.error && e.error.message) || String(e));
+    };
+    return gpu;
+  }
+
+  // assets: { geom, index, textures: [{name,size,data,rg}], perm: Uint32Array(128), mats: MATERIALS }
+  function init(gpu, assets) {
+    const device = gpu.device, q = device.queue;
+    const geomSize = assets.geom.byteLength;
+    gpu.geomBuf = device.createBuffer({ size: geomSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    q.writeBuffer(gpu.geomBuf, 0, assets.geom);
+    gpu.indexBuf = device.createBuffer({
+      size: assets.index.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST
+    });
+    q.writeBuffer(gpu.indexBuf, 0, assets.index);
+    gpu.indexCount = assets.index.length;
+    gpu.partBase = assets.base;
+    gpu.partStride = assets.stride;
+
+    const ib = (bytes, extra) => device.createBuffer({
+      size: Math.max(16, bytes), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | (extra || 0)
+    });
+    gpu.bufPart = ib(L.MAX_PART_INST * L.INSTANCE_BYTES);
+    gpu.bufItem = ib(L.MAX_RENDER_ITEMS * L.INSTANCE_BYTES);
+    gpu.bufRock = ib(L.MAX_ROCK_INST * L.INSTANCE_BYTES);
+    gpu.bufCloud = ib(L.MAX_CLOUD_INST * L.INSTANCE_BYTES);
+
+    gpu.uboScene = device.createBuffer({ size: 288, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    gpu.uboMats = device.createBuffer({ size: 576, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    gpu.uboPerm = device.createBuffer({ size: 512, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    q.writeBuffer(gpu.uboPerm, 0, assets.perm);
+    gpu.scene = new Float32Array(72);            // Scene is 288 B: 3 mat4 + 6 vec4
+    gpu.mats = new Float32Array(144);
+
+    const tex = (name, size, data, rg) => {
+      const t = device.createTexture({
+        size: [size, size], format: rg ? 'rg8unorm' : 'r8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+      });
+      q.writeTexture(
+        { texture: t }, data,
+        { bytesPerRow: size * (rg ? 2 : 1), rowsPerImage: size },
+        [size, size]);
+      return t;
+    };
+    gpu.tex = {};
+    for (const t of assets.textures) gpu.tex[t.name] = tex(t.name, t.size, t.data, t.rg);
+
+    gpu.sampler = device.createSampler({
+      magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
+      addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 4
+    });
+    gpu.shadowSampler = device.createSampler({
+      compare: 'less', magFilter: 'nearest', minFilter: 'nearest'
+    });
+
+    gpu.shadowView = (() => {
+      gpu.shadowTex = device.createTexture({
+        size: [SHADOW, SHADOW], format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+      });
+      return gpu.shadowTex.createView();
+    })();
+
+    gpu.hdrMs = device.createTexture({
+      size: [W, H], sampleCount: SAMPLES, format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT
+    });
+    gpu.hdrMsDepth = device.createTexture({
+      size: [W, H], sampleCount: SAMPLES, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT
+    });
+    gpu.hdr = device.createTexture({
+      size: [W, H], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    gpu.hdrView = gpu.hdr.createView();
+    gpu.hdrMsView = gpu.hdrMs.createView();
+    gpu.hdrMsDepthView = gpu.hdrMsDepth.createView();
+
+    // Bloom chain: two sizes, ping-ponged so that no pass ever samples what it writes.
+    // bright -> bl0(480) -> bs0(240) -> bs1(240) -> bl1(480) -> bl0(480) -> composite
+    const blt = (name, w, h) => {
+      gpu[name] = device.createTexture({
+        size: [w, h], format: 'rgba16float',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+      });
+      gpu[name + 'View'] = gpu[name].createView();
+    };
+    gpu.bloomW = 480; gpu.bloomH = 300; gpu.smallW = 240; gpu.smallH = 150;
+    blt('bl0', 480, 300); blt('bl1', 480, 300); blt('bs0', 240, 150); blt('bs1', 240, 150);
+
+    const bgLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        // perm is read by the shared noise helpers, which both vertex and fragment stages call
+        { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }
+      ]
+    });
+    gpu.bindGroup = device.createBindGroup({
+      layout: bgLayout,
+      entries: [
+        { binding: 0, resource: { buffer: gpu.uboScene } },
+        { binding: 1, resource: { buffer: gpu.uboMats } },
+        { binding: 2, resource: gpu.shadowView },
+        { binding: 3, resource: gpu.shadowSampler },
+        { binding: 4, resource: gpu.tex.rockNoise.createView() },
+        { binding: 5, resource: gpu.tex.detailNoise.createView() },
+        { binding: 6, resource: gpu.tex.cloudNoise.createView() },
+        { binding: 7, resource: gpu.sampler },
+        { binding: 8, resource: { buffer: gpu.uboPerm } },
+        { binding: 9, resource: gpu.hdrView },
+        { binding: 10, resource: gpu.sampler },
+        { binding: 11, resource: { buffer: gpu.geomBuf } }
+      ]
+    });
+    // A pass may not sample a texture it is also writing. The shared bind group therefore gets two
+    // small variants: one with a dummy in the shadow slot (used by the shadow pass) and one with a
+    // dummy in the HDR slot (used by the passes that resolve into hdr).
+    gpu.dummyDepth = device.createTexture({
+      size: [4, 4], format: 'depth24plus', usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    gpu.dummyHdr = device.createTexture({
+      size: [4, 4], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    const variant = (shadowSlot, hdrSlot, bloomSlot) => device.createBindGroup({
+      layout: bgLayout,
+      entries: [
+        { binding: 0, resource: { buffer: gpu.uboScene } },
+        { binding: 1, resource: { buffer: gpu.uboMats } },
+        { binding: 2, resource: shadowSlot },
+        { binding: 3, resource: gpu.shadowSampler },
+        { binding: 4, resource: gpu.tex.rockNoise.createView() },
+        { binding: 5, resource: gpu.tex.detailNoise.createView() },
+        { binding: 6, resource: bloomSlot || gpu.tex.cloudNoise.createView() },
+        { binding: 7, resource: gpu.sampler },
+        { binding: 8, resource: { buffer: gpu.uboPerm } },
+        { binding: 9, resource: hdrSlot },
+        { binding: 10, resource: gpu.sampler },
+        { binding: 11, resource: { buffer: gpu.geomBuf } }
+      ]
+    });
+    gpu.bgShadow = variant(gpu.dummyDepth.createView(), gpu.dummyHdr.createView());
+    gpu.bgWrite = variant(gpu.shadowView, gpu.dummyHdr.createView());
+    gpu.bgRead = variant(gpu.shadowView, gpu.hdrView);
+    // One bind group per bloom source: binding 9 is the sampled texture, and the composite gets
+    // the finished bloom in binding 6 next to the HDR scene in binding 9.
+    gpu.bgBloom0 = variant(gpu.dummyDepth.createView(), gpu.bl0View);
+    gpu.bgBloom1 = variant(gpu.dummyDepth.createView(), gpu.bl1View);
+    gpu.bgBloomS0 = variant(gpu.dummyDepth.createView(), gpu.bs0View);
+    gpu.bgBloomS1 = variant(gpu.dummyDepth.createView(), gpu.bs1View);
+    gpu.bgComposite = variant(gpu.dummyDepth.createView(), gpu.hdrView, gpu.bl0View);
+    gpu.bgLayout = bgLayout;
+
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bgLayout] });
+    gpu.pipelineLayout = pipelineLayout;
+
+    const depthState = { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' };
+    const depthReadOnly = { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' };
+    const blendAlpha = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }
+    };
+    const HDR = { format: 'rgba16float', samples: SAMPLES };
+    const HALF = { format: 'rgba16float' };
+
+    // Winding of the procedural quads is not guaranteed everywhere, so nothing is culled and the
+    // fragment shader flips the normal towards the viewer instead.
+    const mk = (name, vs, fs, targets, depth, msaa, instanced) => device.createRenderPipeline({
+      layout: pipelineLayout,
+      vertex: {
+        module: device.createShaderModule({ code: shader(name) }), entryPoint: vs,
+        buffers: instanced === false ? [] : [instanceLayout]
+      },
+      fragment: fs ? {
+        module: device.createShaderModule({ code: shader(name) }), entryPoint: fs, targets: targets
+      } : undefined,
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: depth,
+      multisample: msaa ? { count: SAMPLES } : { count: 1 }
+    });
+
+    gpu.pipes = {
+      shadowParts: mk('shadow', 'vsParts', null, null, depthState, false),
+      shadowRock: mk('shadow', 'vsRock', null, null, depthState, false),
+      opaque: mk('pbr', 'vsParts', 'fsPbr', [HDR], depthState, true),
+      rock: mk('pbr', 'vsRock', 'fsPbr', [HDR], depthState, true),
+      cloud: mk('pbr', 'vsCloud', 'fsCloud', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
+      ghost: mk('pbr', 'vsParts', 'fsGhost', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
+      sky: mk('sky', 'vsSky', 'fsSky', [HDR], undefined, true, false),
+      bloomBright: mk('bloom', 'vsFs', 'fsBright', [HALF], undefined, false, false),
+      bloomDownH: mk('bloom', 'vsFs', 'fsDownH', [HALF], undefined, false, false),
+      bloomDownV: mk('bloom', 'vsFs', 'fsDownV', [HALF], undefined, false, false),
+      bloomUpH: mk('bloom', 'vsFs', 'fsUpH', [HALF], undefined, false, false),
+      bloomUpV: mk('bloom', 'vsFs', 'fsUpV', [HALF], undefined, false, false),
+      composite: mk('composite', 'vsComposite', 'fsComposite', [{ format: gpu.format }], undefined, false, false)
+    };
+
+    // preallocated pass descriptors, the frame loop only rewrites the views
+    gpu.descShadow = {
+      label: 'shadow', colorAttachments: [],
+      depthStencilAttachment: { view: gpu.shadowView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' }
+    };
+    gpu.descSky = {
+      label: 'sky',
+      colorAttachments: [{ view: gpu.hdrMsView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }]
+    };
+    gpu.descScene = {
+      label: 'scene',
+      colorAttachments: [{ view: gpu.hdrMsView, resolveTarget: gpu.hdrView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'load', storeOp: 'discard' }],
+      depthStencilAttachment: { view: gpu.hdrMsDepthView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' }
+    };
+    gpu.descPost = { label: 'composite', colorAttachments: [{ view: null, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }] };
+    // Bloom targets. descBloom0 is used twice (the bright pass and the last upsample both
+    // write bl0), which is fine because the passes never overlap.
+    const pass = (label, view) => ({
+      label: label,
+      colorAttachments: [{ view: view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }]
+    });
+    gpu.descBloom0 = pass('bloomBright', gpu.bl0View);
+    gpu.descBloom1 = pass('bloomUpH', gpu.bl1View);
+    gpu.descSmall0 = pass('bloomDownH', gpu.bs0View);
+    gpu.descSmall1 = pass('bloomDownV', gpu.bs1View);
+    return gpu;
+  }
+
+  // Materials and the ambient/fog/ghost block, written once into the staging array.
+  function uploadMaterials(gpu, materials, ambient, fog, ghost) {
+    const m = gpu.mats;
+    for (let i = 0; i < 16; i++) {
+      const s = materials[i];
+      m[i * 4] = s[0]; m[i * 4 + 1] = s[1]; m[i * 4 + 2] = s[2]; m[i * 4 + 3] = s[3];
+      m[64 + i * 4] = s[4]; m[64 + i * 4 + 1] = s[5]; m[64 + i * 4 + 2] = s[6]; m[64 + i * 4 + 3] = s[7];
+    }
+    m[128] = ambient[0]; m[129] = ambient[1]; m[130] = ambient[2]; m[131] = ambient[3];
+    m[132] = fog[0]; m[133] = fog[1]; m[134] = fog[2]; m[135] = fog[3];
+    m[136] = ghost[0]; m[137] = ghost[1]; m[138] = ghost[2]; m[139] = ghost[3];
+    gpu.device.queue.writeBuffer(gpu.uboMats, 0, m);
+  }
+
+  function uploadScene(gpu) {
+    gpu.device.queue.writeBuffer(gpu.uboScene, 0, gpu.scene);
+  }
+
+  const GPU = {
+    create: create, init: init, makeCounter: makeCounter,
+    uploadMaterials: uploadMaterials, uploadScene: uploadScene,
+    W: W, H: H, SAMPLES: SAMPLES, SHADOW: SHADOW
+  };
+  AF.GPU = GPU;
+  if (typeof module !== 'undefined' && module.exports) module.exports = GPU;
+})();
+
+/* ---- src/render.js ---- */
+(function () {
+  'use strict';
+  // Frame assembly (plan section 8): simulation state -> instance proxies -> WebGPU passes.
+  //
+  // Every proxy array comes from AF.LAYOUT.alloc, so filling them writes into memory reserved at
+  // boot; the only per-frame work is arithmetic. Pass order is
+  //   shadow (parts, items, island) -> sky -> scene (island, parts, items, clouds, ghost) ->
+  //   composite,
+  // which is 10 draw calls and is counted by gpu.draws (R03).
+  const AF = globalThis.AF, L = AF.LAYOUT, M = AF.MESH, D = AF.DEFS;
+  const K = D.K, ITEM = D.ITEM, PART = M.PART;
+  const NC = L.NC, LANES = L.LANES, IFLOATS = L.INSTANCE_BYTES / 4;   // 12 float per instance
+  const GX = L.GRID_X, GY = L.GRID_Y, ZS = GX * GY;
+  const PI = Math.PI;
+  const LIFT_PERIOD = AF.SIM ? AF.SIM.LIFT_PERIOD : 67;
+  const EDGE_CAP = D.EDGE_CAP;
+
+  // Buildings are authored around the local origin; this puts each one on the floor of its cell.
+  const BASE_Z = new Float32Array(16);
+  BASE_Z[K.BELT] = -0.40; BASE_Z[K.RAMP] = -0.40; BASE_Z[K.BELT_EL] = -0.34;
+  BASE_Z[K.SPLITTER] = -0.40; BASE_Z[K.MERGER] = -0.40; BASE_Z[K.CHUTE] = -0.34;
+  BASE_Z[K.LIFT] = -0.50; BASE_Z[K.MINE] = -0.50; BASE_Z[K.FURNACE] = -0.50;
+  BASE_Z[K.FORGE] = -0.50; BASE_Z[K.PIPE] = -0.26; BASE_Z[K.PUMP] = -0.50;
+  BASE_Z[K.REACTOR] = -0.34; BASE_Z[K.PORTAL] = -0.30;
+  const ITEM_LIFT = -0.14;                 // items ride on the belt deck
+  const ITEM_MAT = new Int32Array([0, 6, 3, 13]);         // none, ore, plate, core
+  const ITEM_EMI = new Float32Array([0, 0, 0.0, 0.75]);
+  // Lighting block uploaded once (and again when the placement preview turns red). Module level
+  // arrays so changing the tint allocates nothing.
+  const AMBIENT = [0.18, 0.23, 0.34, 0.26];
+  const FOG = [0.44, 0.55, 0.72, 0.0036];
+  const GHOST_OK = [0.35, 1.00, 0.55, 0.40];
+  const GHOST_BAD = [1.00, 0.32, 0.28, 0.42];
+  const FLAG = AF.SIM ? AF.SIM.FLAG : { OVERHEAT: 1, MIXED: 2, ACCEPTED: 4, PRODUCING: 8 };
+
+  // ---- boot assets -------------------------------------------------------------
+  // One combined geometry buffer: 25 building parts (each MAX_PART_VERTS wide, sharing the fixed
+  // index range) followed by the island shell, which is drawn non-indexed as a single instance.
+  function makeAssets(sim) {
+    const specs = M.makePartSpecs();
+    const comb = M.buildCombined(specs);
+    const island = M.buildIsland(sim.s.terrainH, GX, GY, sim.s.noisePerm);
+    const geom = new Float32Array(comb.data.length + island.data.length);
+    geom.set(comb.data, 0);
+    geom.set(island.data, comb.data.length);
+    const tex = M.genTextures(20261208);
+    return {
+      geom: geom, index: comb.index, base: comb.base, stride: comb.stride,
+      islandBase: comb.stride * comb.parts, islandCount: island.count,
+      islandVerts: island.data.length / M.VERT_FLOATS,
+      textures: tex.list, perm: tex.perm
+    };
+  }
+
+  // ---- instance writer ---------------------------------------------------------
+  // Layout matches AF.LAYOUT.INSTANCE_BYTES: posScale(4) quat(4) misc(4) with
+  // misc = (part base vertex, spin phase, emissive factor, material + 1).
+  function putInst(a, o, px, py, pz, sc, qx, qy, qz, qw, partBase, phase, emis, mat) {
+    a[o] = px; a[o + 1] = py; a[o + 2] = pz; a[o + 3] = sc;
+    a[o + 4] = qx; a[o + 5] = qy; a[o + 6] = qz; a[o + 7] = qw;
+    a[o + 8] = partBase; a[o + 9] = phase; a[o + 10] = emis; a[o + 11] = mat;
+  }
+
+  function attach(gpu, sim, assets) {
+    const device = gpu.device;
+    const parts = M.buildPartLists();
+    const r = {
+      sim: sim, gpu: gpu, store: sim.s,
+      parts: parts,
+      // direction traffic enters a lane cell, refreshed each frame from cellNext
+      entry: new Int32Array(NC * 3),
+      hasEntry: new Uint8Array(NC),
+      q: new Float32Array(4),
+      ghostArr: new Float32Array(parts.perKind * IFLOATS),
+      nParts: 0, nItems: 0, nClouds: 0, nGhost: 0,
+      ghostOn: 0, ghostCell: -1, ghostKind: 0, ghostRot: 0, ghostTintOk: -1,
+      islandCount: assets.islandCount, islandBase: assets.islandBase,
+      // The cut sits above the brightest cloud sea puff (~1.5 linear) and below every emissive
+      // part, so a large bright background cannot add a screen wide veil over the island.
+      sunI: 3.40, exposure: 0.95, shadowOn: 1, bloomOn: 1, bloomCut: 1.70, bloomSpread: 2.6,
+      bloomGain: 3.2, drawsLast: 0
+    };
+    // one instance holding the whole island shell: identity transform, own vertex range
+    gpu.bufIsland = device.createBuffer({
+      size: L.INSTANCE_BYTES, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
+    });
+    const id = new Float32Array(IFLOATS);
+    putInst(id, 0, 0, 0, 0, 1, 0, 0, 0, 1, r.islandBase, 0, 0, 0);
+    device.queue.writeBuffer(gpu.bufIsland, 0, id);
+    gpu.bufGhost = device.createBuffer({
+      size: r.parts.perKind * L.INSTANCE_BYTES, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
+    });
+    r.store = sim.s;
+    setGhostTint(r, true);
+    buildClouds(r);
+    return r;
+  }
+
+  // A jittered billboard field under the island; drift and shading come from the shader.
+  function buildClouds(r) {
+    const a = r.store.cloudInst, base = -8.5, step = 3.1, cloudBase = r.gpu.partBase[PART.CLOUD];
+    let n = 0, row = 0;
+    for (let gy = -6; gy < GY + 6 && n < L.MAX_CLOUD_INST; gy += 2) {
+      let k = 0;
+      for (let gx = -6; gx < GX + 6 && n < L.MAX_CLOUD_INST; gx += 2) {
+        const jx = ((row * 37 + k * 91) % 17) * 0.11 - 0.9;
+        const jy = ((row * 53 + k * 71) % 13) * 0.13 - 0.8;
+        const z = base + ((row * 17 + k * 29) % 23) * 0.24;
+        const s = 5.4 + ((row * 11 + k * 7) % 9) * 0.55;
+        const o = n * IFLOATS;
+        a[o] = gx * step + jx + 16; a[o + 1] = gy * step + jy + 16; a[o + 2] = z; a[o + 3] = s;
+        a[o + 4] = 0; a[o + 5] = 0; a[o + 6] = 0; a[o + 7] = 1;
+        a[o + 8] = cloudBase; a[o + 9] = 0;
+        a[o + 10] = 0.30 + ((row * 3 + k * 5) % 7) * 0.075;      // puff brightness / opacity
+        a[o + 11] = ((row * 13 + k * 29) % 11) / 11;             // silhouette seed
+        n++; k++;
+      }
+      row++;
+    }
+    r.nClouds = n;
+  }
+
+  // ---- helpers -----------------------------------------------------------------
+  function cellX(c) { return c % GX; }
+  function cellY(c) { return ((c / GX) | 0) % GY; }
+  function cellZ(c) { return (c / ZS) | 0; }
+
+  // Which way traffic comes into each lane cell: one pass over the cells, no allocation.
+  function refreshEntryDirs(r) {
+    const s = r.store, en = r.entry, has = r.hasEntry;
+    has.fill(0);
+    for (let c = 0; c < NC; c++) {
+      const n = s.cellNext[c];
+      if (n < 0 || s.cellLaneCount[c] === 0) continue;
+      const o = n * 3;
+      en[o] = cellX(n) - cellX(c); en[o + 1] = cellY(n) - cellY(c); en[o + 2] = cellZ(n) - cellZ(c);
+      has[n] = 1;
+    }
+  }
+
+  // 0..1 how hot a machine is compared with its own cut-out limit.
+  function heat01(kind, t) {
+    const h = D.HEAT[kind];
+    if (!h) return 0;
+    let f = (t - D.AMB) / (h.over - D.AMB);
+    return f < 0 ? 0 : (f > 1 ? 1 : f);
+  }
+
+  // ---- buildings and machines --------------------------------------------------
+  function fillParts(r, time) {
+    const s = r.store, a = s.partInst, list = r.parts;
+    const spin = time * 2.6, slowSpin = time * 0.5;
+    let n = 0;
+    for (let c = 0; c < NC; c++) {
+      const ck = s.cellKind[c];
+      const kind = ck & 15;
+      if (kind === 0) continue;
+      const rot = ck >> 4;
+      const count = list.count[kind];
+      if (count <= 0 || n + count > L.MAX_PART_INST) continue;
+      const px = cellX(c) + 0.5, py = cellY(c) + 0.5, pz = cellZ(c) + 0.5;
+      // yaw follows the rotation; a ramp also pitches along its travel direction
+      let pitch = 0;
+      if (kind === K.RAMP || kind === K.BELT_EL) {
+        const t = s.cellNext[c];
+        if (t >= 0) pitch = Math.atan2(cellZ(t) - cellZ(c), 1) * (cellZ(t) > cellZ(c) ? -1 : 1);
+      }
+      M.qEuler(rot * PI * 0.5, 0, pitch, r.q);
+      const q = r.q;
+      const cosR = Math.cos(rot * PI * 0.5), sinR = Math.sin(rot * PI * 0.5);
+      const h1 = heat01(kind, s.cellTemp[c]);
+      const producing = (s.cellFlags[c] & FLAG.PRODUCING) !== 0 ? 1 : 0;
+      const hot = (s.cellFlags[c] & FLAG.OVERHEAT) !== 0 ? 1 : 0;
+      const flow = s.cellFlow[c] > EDGE_CAP ? EDGE_CAP : s.cellFlow[c];
+      const fluid = (kind === K.PIPE || kind === K.PUMP) ? s.netFluid[s.fluidNet[c]] : 0;
+      const drop = cellZ(c) - s.terrainH[c % ZS];
+      for (let i = 0; i < count; i++) {
+        const e = (kind * list.perKind + i) * list.entry;
+        const part = list.table[e] | 0;
+        let mat = list.table[e + 1], emis = 0, phase = 0, scale = list.table[e + 7];
+        let ox = list.table[e + 2], oy = list.table[e + 3], oz = list.table[e + 4] + BASE_Z[kind];
+        switch (part) {
+          case PART.ROLLER: phase = spin; break;
+          case PART.DRILL: phase = producing ? time * 7.5 : 0.4; break;
+          case PART.COIL: phase = slowSpin; emis = h1 * (0.4 + 0.6 * producing); break;
+          case PART.RING: phase = slowSpin * 0.6; break;
+          case PART.MOUTH: emis = h1 * (0.35 + 0.65 * producing); break;
+          case PART.CORE: emis = 0.35 + 0.55 * h1 + 0.10 * Math.sin(time * 3.1); break;
+          case PART.PANE: emis = 0.70 + 0.30 * Math.sin(time * 2.2 + px + py); break;
+          case PART.CHIMNEY: phase = slowSpin; break;
+          case PART.LIFT_CAR:
+            oz = (s.cellProg[c] / LIFT_PERIOD) * 1.0 - 0.5 + BASE_Z[kind];
+            break;
+          case PART.PILLAR:
+            scale = drop > 0.7 ? drop : 0.7; oz = 0;
+            break;
+          case PART.PIPE_FLUID:
+            emis = flow / EDGE_CAP;
+            mat = fluid === D.FLUID.AETHER ? 8 : 9;
+            break;
+          case PART.PISTON: phase = flow > 0.01 ? time * 3.4 : 0; break;
+          default: break;
+        }
+        // the part offset is authored in belt space, so it has to turn with the building
+        const wx = px + (ox * cosR - oy * sinR);
+        const wy = py + (ox * sinR + oy * cosR);
+        putInst(a, n * IFLOATS, wx, wy, pz + oz, scale, q[0], q[1], q[2], q[3],
+          r.gpu.partBase[part], phase, hot ? emis * 0.3 : emis, mat + 1);
+        n++;
+      }
+    }
+    r.nParts = n;
+  }
+
+  // ---- items on the belts ------------------------------------------------------
+  function fillItems(r, time, alpha) {
+    const s = r.store, a = s.itemInst, en = r.entry, has = r.hasEntry;
+    const maxStep = 0.06;                // chute speed / TPS, anything larger is a handover
+    let n = 0;
+    for (let c = 0; c < NC && n < L.MAX_RENDER_ITEMS; c++) {
+      const lane = s.cellLaneCount[c];
+      if (lane !== 0) {
+        const t = s.cellNext[c];
+        let dx, dy, dz;
+        if (has[c]) { dx = en[c * 3]; dy = en[c * 3 + 1]; dz = en[c * 3 + 2]; }
+        else if (t >= 0) { dx = cellX(t) - cellX(c); dy = cellY(t) - cellY(c); dz = cellZ(t) - cellZ(c); }
+        else { dx = 0; dy = 0; dz = 0; }
+        const bx = cellX(c) + 0.5, by = cellY(c) + 0.5, bz = cellZ(c) + 0.5;
+        for (let k = 0; k < lane; k++) {
+          const slot = c * LANES + k;
+          const dNow = s.itemDist[slot];
+          const dPrev = s.prevDist[slot];
+          const step = dNow - dPrev;
+          const f = Math.abs(step) > maxStep ? 1 : alpha;
+          const d = dPrev + step * f;
+          const kind = s.itemKind[slot];
+          putInst(a, n * IFLOATS,
+            bx + dx * (d - 0.5), by + dy * (d - 0.5), bz + dz * (d - 0.5) + ITEM_LIFT,
+            1, 0, 0, 0, 1, r.gpu.partBase[PART.ITEM], 0,
+            ITEM_EMI[kind] * (0.75 + 0.25 * Math.sin(time * 4 + bx + by)),
+            (ITEM_MAT[kind] || 6) + 1);
+          n++;
+          if (n >= L.MAX_RENDER_ITEMS) break;
+        }
+      }
+      c++;
+    }
+    r.nItems = n;
+  }
+
+  // the previous tick's distances, so 30 Hz state animates smoothly at 180 Hz
+  function snapshotPrev(r) {
+    r.store.prevDist.set(r.store.itemDist);
+  }
+
+  // ---- ghost preview -----------------------------------------------------------
+  function fillGhost(r) {
+    const s = r.store, list = r.parts;
+    if (r.ghostCell < 0 || !r.ghostOn) { r.nGhost = 0; return 0; }
+    const kind = r.ghostKind & 15, rot = r.ghostRot;
+    const count = list.count[kind];
+    if (count <= 0) { r.nGhost = 0; return 0; }
+    const c = r.ghostCell;
+    const px = cellX(c) + 0.5, py = cellY(c) + 0.5, pz = cellZ(c) + 0.5;
+    M.qEuler(rot * PI * 0.5, 0, 0, r.q);
+    const cosR = Math.cos(rot * PI * 0.5), sinR = Math.sin(rot * PI * 0.5);
+    for (let i = 0; i < count; i++) {
+      const e = (kind * list.perKind + i) * list.entry;
+      const ox = list.table[e + 2], oy = list.table[e + 3], oz = list.table[e + 4] + BASE_Z[kind];
+      putInst(r.ghostArr, i * IFLOATS, px + ox * cosR - oy * sinR, py + ox * sinR + oy * cosR,
+        pz + oz, 1, r.q[0], r.q[1], r.q[2], r.q[3],
+        r.gpu.partBase[list.table[e] | 0], 0, 0, list.table[e + 1] + 1);
+    }
+    r.gpu.device.queue.writeBuffer(r.gpu.bufGhost, 0, r.ghostArr, 0, count * IFLOATS);
+    r.nGhost = count;
+    return count;
+  }
+
+  // ---- uniforms ----------------------------------------------------------------
+  function uploadScene(r, cam, time) {
+    const gpu = r.gpu, sc = gpu.scene;
+    sc.set(cam.viewProj, 0);
+    sc.set(cam.invViewProj, 16);
+    sc.set(cam.sunViewProj, 32);
+    sc[48] = cam.eye[0]; sc[49] = cam.eye[1]; sc[50] = cam.eye[2]; sc[51] = AF.CAMERA.FOV;
+    sc[52] = cam.sunDir[0]; sc[53] = cam.sunDir[1]; sc[54] = cam.sunDir[2]; sc[55] = r.sunI;
+    sc[56] = cam.right[0]; sc[57] = cam.right[1]; sc[58] = cam.right[2]; sc[59] = AF.CAMERA.NEAR;
+    sc[60] = cam.up[0]; sc[61] = cam.up[1]; sc[62] = cam.up[2]; sc[63] = AF.CAMERA.FAR;
+    sc[64] = time; sc[65] = (2 * cam.sunSpan) / AF.GPU.SHADOW;
+    sc[66] = r.shadowOn; sc[67] = r.exposure;
+    sc[68] = r.bloomOn; sc[69] = r.bloomCut; sc[70] = r.bloomSpread; sc[71] = r.bloomGain;
+    AF.GPU.uploadScene(gpu);
+  }
+
+  function setGhostTint(r, ok) {
+    const gpu = r.gpu;
+    if (ok === r.ghostTintOk) return;
+    r.ghostTintOk = ok;
+    AF.GPU.uploadMaterials(gpu, M.MATERIALS, AMBIENT, FOG, ok ? GHOST_OK : GHOST_BAD);
+  }
+
+  // One full screen pass of the post chain. A module level helper instead of a closure, because
+  // the frame path must not allocate (rule 1.6).
+  function fsPass(d, enc, name, desc, group, pipeline) {
+    d.begin(name, enc.beginRenderPass(desc));
+    d.inner.setBindGroup(0, group);
+    d.inner.setPipeline(pipeline);
+    d.draw(3);
+    d.end();
+  }
+
+  // ---- one frame ---------------------------------------------------------------
+  function frame(r, cam, time, alpha) {
+    const gpu = r.gpu, device = gpu.device, q = device.queue, d = gpu.draws;
+    refreshEntryDirs(r);
+    fillParts(r, time);
+    fillItems(r, time, alpha);
+    fillGhost(r);
+    uploadScene(r, cam, time);
+
+    q.writeBuffer(gpu.bufPart, 0, r.store.partInst, 0, r.nParts * IFLOATS);
+    q.writeBuffer(gpu.bufItem, 0, r.store.itemInst, 0, r.nItems * IFLOATS);
+    q.writeBuffer(gpu.bufCloud, 0, r.store.cloudInst, 0, r.nClouds * IFLOATS);
+
+    d.frame = 0;
+    const enc = device.createCommandEncoder();
+
+    if (r.shadowOn) {
+      d.begin('shadow', enc.beginRenderPass(gpu.descShadow));
+      d.inner.setBindGroup(0, gpu.bgShadow);      // binding 2 must not be the live depth target
+      d.inner.setIndexBuffer(gpu.indexBuf, 'uint16');
+      d.inner.setPipeline(gpu.pipes.shadowParts);
+      d.inner.setVertexBuffer(0, gpu.bufPart);
+      d.drawIndexed(gpu.indexCount, r.nParts);
+      d.inner.setVertexBuffer(0, gpu.bufItem);
+      d.drawIndexed(gpu.indexCount, r.nItems);
+      d.inner.setPipeline(gpu.pipes.shadowRock);   // same displacement as in the scene pass
+      d.inner.setVertexBuffer(0, gpu.bufIsland);
+      d.draw(r.islandCount);
+      d.end();
+    }
+
+    d.begin('sky', enc.beginRenderPass(gpu.descSky));
+    d.inner.setBindGroup(0, gpu.bgWrite);         // this pass writes hdr, so it must not sample it
+    d.inner.setPipeline(gpu.pipes.sky);
+    d.draw(3);
+    d.end();
+
+    d.begin('scene', enc.beginRenderPass(gpu.descScene));
+    d.inner.setBindGroup(0, gpu.bgWrite);
+    d.inner.setIndexBuffer(gpu.indexBuf, 'uint16');
+    d.inner.setPipeline(gpu.pipes.opaque);
+    d.inner.setVertexBuffer(0, gpu.bufIsland);
+    d.draw(r.islandCount);
+    d.inner.setVertexBuffer(0, gpu.bufPart);
+    d.drawIndexed(gpu.indexCount, r.nParts);
+    d.inner.setVertexBuffer(0, gpu.bufItem);
+    d.drawIndexed(gpu.indexCount, r.nItems);
+    d.inner.setPipeline(gpu.pipes.cloud);
+    d.inner.setVertexBuffer(0, gpu.bufCloud);
+    d.draw(6, r.nClouds);                            // the cloud quad is two triangles
+    if (r.nGhost > 0) {
+      d.inner.setPipeline(gpu.pipes.ghost);
+      d.inner.setVertexBuffer(0, gpu.bufGhost);
+      d.drawIndexed(gpu.indexCount, r.nGhost);
+    }
+    d.end();
+
+    // Bloom: threshold, two separable blurs at quarter size, two wider ones back at half size.
+    // The chain ping-pongs between two textures per size, so no pass reads its own target.
+    if (r.bloomOn > 0) {
+      fsPass(d, enc, 'bloomBright', gpu.descBloom0, gpu.bgRead, gpu.pipes.bloomBright);
+      fsPass(d, enc, 'bloomDownH', gpu.descSmall0, gpu.bgBloom0, gpu.pipes.bloomDownH);
+      fsPass(d, enc, 'bloomDownV', gpu.descSmall1, gpu.bgBloomS0, gpu.pipes.bloomDownV);
+      fsPass(d, enc, 'bloomUpH', gpu.descBloom1, gpu.bgBloomS1, gpu.pipes.bloomUpH);
+      fsPass(d, enc, 'bloomUpV', gpu.descBloom0, gpu.bgBloom1, gpu.pipes.bloomUpV);
+    }
+
+    gpu.descPost.colorAttachments[0].view = gpu.ctx.getCurrentTexture().createView();
+    d.begin('composite', enc.beginRenderPass(gpu.descPost));
+    d.inner.setBindGroup(0, gpu.bgComposite);     // reads the resolved hdr plus the bloom
+    d.inner.setPipeline(gpu.pipes.composite);
+    d.draw(3);
+    d.end();
+
+    device.queue.submit([enc.finish()]);
+    d.close();
+    r.drawsLast = d.frame;
+  }
+
+  const RENDER = {
+    makeAssets: makeAssets, attach: attach, frame: frame, snapshotPrev: snapshotPrev,
+    setGhostTint: setGhostTint, BASE_Z: BASE_Z, ITEM_LIFT: ITEM_LIFT
+  };
+  AF.RENDER = RENDER;
+  if (typeof module !== 'undefined' && module.exports) module.exports = RENDER;
+})();
+
 /* ---- src/main.js ---- */
 (function () {
   'use strict';
-  // Boot module (M0). Reserves the WebGPU device, locks the drawing buffer to
-  // 1920 x 1200 and reports the result in the overlay. The renderer, simulation and
-  // UI arrive in M2..M5; nothing here is on the per-frame path yet except frame().
-  const AF = globalThis.AF;
-  const L = AF.LAYOUT;
-
+  // Boot and the main loop (plan section 10). The simulation runs on a fixed 30 TPS step that is
+  // completely independent of the render rate; rendering interpolates between the last two ticks.
+  // Right drag orbits, middle drag pans, the wheel zooms, left click builds (shift = remove).
+  // The DOM is written at most 4 times a second and the frame path allocates nothing.
+  const AF = globalThis.AF, L = AF.LAYOUT, D = AF.DEFS;
+  const K = D.K, TAG = D.TAG;
   const canvas = document.getElementById('view');
   const boot = document.getElementById('boot');
+  const DT = 1 / L.TPS;
+
+  const PALETTE = [K.BELT, K.RAMP, K.BELT_EL, K.SPLITTER, K.MERGER, K.CHUTE, K.LIFT,
+    K.MINE, K.FURNACE, K.FORGE, K.PIPE, K.PUMP, K.REACTOR, K.PORTAL];
+  const NAMES = ['belt', 'ramp belt', 'elevated belt', 'splitter', 'merger', 'drop tube', 'lift',
+    'miner', 'furnace', 'forge', 'pipe', 'pump', 'reactor', 'portal'];
+  const REASONS = ['ok', 'occupied', 'outside', 'too high', 'no support',
+    'needs an ore vein', 'needs a spring or geyser', 'reactor already placed', 'nothing to remove'];
+
   const api = {
-    version: AF.VERSION,
-    gpu: 'pending',
-    adapter: '',
-    frames: 0,
-    layoutTotalBytes: L.total,
-    stateHash: function () { return 0; },
-    tick: function () { return 0; }
+    version: AF.VERSION, gpu: 'pending', adapter: '', frames: 0, draws: 0, scene: 'showcase',
+    layoutTotalBytes: L.total, tick: 0, items: 0, cpuMs: 0, cpuP95: 0, error: '',
+    freeze: 0,                       // test hook: stop the simulation and the clock (R13)
+    stateHash: function () { return sim ? AF.SIM.stateHash(sim) : 0; },
+    // Test hooks: world to canvas pixels and canvas NDC to a build cell. Both allocate a
+    // string, which is fine because the frame path never calls them.
+    project: function (x, y, z) {
+      const m = cam.viewProj;
+      const w = (m[3] * x + m[7] * y + m[11] * z + m[15]) || 1;
+      return (((m[0] * x + m[4] * y + m[8] * z + m[12]) / w * 0.5 + 0.5) * canvas.clientWidth).toFixed(1) + ',' +
+        (((1 - ((m[1] * x + m[5] * y + m[9] * z + m[13]) / w * 0.5 + 0.5))) * canvas.clientHeight).toFixed(1);
+    },
+    // "hit voxel|placement cell|kind|reason for a belt", all resolved against the live world
+    pick: function (nx, ny) {
+      const p = AF.RAYCAST.pick(sim.s, AF.RAYCAST.makeRay(cam, nx, ny, ray));
+      if (p[8] === 0) return '-|-|0|-';
+      const cell = p[3] + L.GRID_X * (p[4] + L.GRID_Y * p[5]);
+      return p[0] + ',' + p[1] + ',' + p[2] + '|' + p[3] + ',' + p[4] + ',' + p[5] + '|'
+        + p[8] + '|' + AF.GRID.canBuild(sim.s, cell, PALETTE[slot], rot);
+    }
   };
   globalThis.__aether = api;
 
+  let sim = null, cam = null, gpu = null, ren = null;
+  const ray = new Float32Array(6);
+  const mouse = { nx: 0, ny: 0, has: false, drag: 0, lx: 0, ly: 0 };
+  let slot = 0, rot = 0, reason = 0, shiftKey = false;
+  let acc = 0, last = 0, gameT = 0, hudAt = 0, fpsAt = 0, framesMark = 0, fps = 0;
+  // frame time ring, kept in a preallocated pair of arrays so the statistics allocate nothing
+  const RING = 256, ring = new Float32Array(RING), sorted = new Float32Array(RING);
+  let ringAt = 0, ringFill = 0;
+
   function show(text) { if (boot) boot.textContent = text; }
 
-  // Fixed drawing buffer regardless of devicePixelRatio (spec 3).
+  // Fixed drawing buffer regardless of devicePixelRatio (spec section 3).
   function fit() {
     const w = 1920, h = 1200;
     if (canvas.width !== w) canvas.width = w;
@@ -1345,6 +3458,242 @@
     const scale = Math.min(window.innerWidth / w, window.innerHeight / h);
     canvas.style.width = Math.round(w * scale) + 'px';
     canvas.style.height = Math.round(h * scale) + 'px';
+  }
+
+  // ---- the showcase world (M2) -------------------------------------------------
+  // Four lines that exercise every building at once: the full chain (miner, furnace, forge,
+  // reactor with both fluids), a splitter/merger pair, a lift with an elevated section crossing
+  // a ground line plus a drop tube, and a ramp up onto the high terrace.
+  function buildShowcase(sim) {
+    const s = sim.s, G = AF.GRID, GX = L.GRID_X, GY = L.GRID_Y;
+    const at = (x, y, z) => x + GX * (y + GY * z);
+    G.flatten(s, 4, 4, 24, 24, 3);
+    G.flatten(s, 20, 20, 8, 8, 4);
+    const put = (x, y, z, kind, r) => { s.cellKind[at(x, y, z)] = kind | ((r || 0) << 4); };
+    const tag = (x, y, t) => { s.terrainTag[y * GX + x] = t; };
+    const line = (x, y, z, n, kind, r) => { for (let i = 0; i < n; i++) put(x + i, y, z, kind, r); };
+
+    // A: miner -> furnace -> forge -> reactor, cooled by cloud water, fed with aether
+    tag(5, 8, TAG.VEIN); put(5, 8, 3, K.MINE, 0);
+    line(6, 8, 3, 3, K.BELT, 0); put(9, 8, 3, K.FURNACE, 0);
+    line(10, 8, 3, 2, K.BELT, 0); put(12, 8, 3, K.FORGE, 0);
+    line(13, 8, 3, 2, K.BELT, 0); put(15, 8, 3, K.REACTOR, 0);
+    tag(5, 10, TAG.SPRING); put(5, 10, 3, K.PUMP, 0);
+    line(6, 10, 3, 4, K.PIPE, 0); put(9, 9, 3, K.PIPE, 0);
+    tag(5, 6, TAG.GEYSER); put(5, 6, 3, K.PUMP, 0);
+    line(6, 6, 3, 10, K.PIPE, 0); put(12, 7, 3, K.PIPE, 0); put(15, 7, 3, K.PIPE, 0);
+
+    // B: splitter feeds two routes of different length, merger burns the plates
+    tag(4, 14, TAG.VEIN); put(4, 14, 3, K.MINE, 0);
+    put(5, 14, 3, K.BELT, 0); put(6, 14, 3, K.SPLITTER, 0);
+    line(7, 14, 3, 3, K.BELT, 0);
+    put(6, 15, 3, K.BELT, 1); put(6, 16, 3, K.BELT, 0);
+    line(7, 16, 3, 4, K.BELT, 0); put(10, 16, 3, K.BELT, 3); put(10, 15, 3, K.BELT, 3);
+    put(10, 14, 3, K.MERGER, 0); put(11, 14, 3, K.BELT, 0);
+    put(12, 14, 3, K.FURNACE, 0); put(13, 14, 3, K.BELT, 0); put(14, 14, 3, K.PORTAL, 0);
+    tag(12, 16, TAG.SPRING); put(12, 16, 3, K.PUMP, 0); put(12, 15, 3, K.PIPE, 0);
+
+    // C: lift up to an elevated line that crosses a ground line, then a drop tube down
+    tag(5, 19, TAG.VEIN); put(5, 19, 3, K.MINE, 0);
+    put(6, 19, 3, K.BELT, 0); put(7, 19, 3, K.LIFT, 0);
+    put(7, 19, 4, K.BELT_EL, 0); put(8, 19, 4, K.BELT_EL, 0);
+    put(9, 19, 4, K.BELT_EL, 0); put(10, 19, 4, K.CHUTE, 0);
+    put(10, 19, 3, K.BELT, 0); put(11, 19, 3, K.BELT, 0); put(12, 19, 3, K.PORTAL, 0);
+    tag(8, 16, TAG.VEIN); put(8, 16, 3, K.MINE, 1);
+    put(8, 17, 3, K.BELT, 1); put(8, 18, 3, K.BELT, 1);
+    put(8, 19, 3, K.BELT, 1); put(8, 20, 3, K.BELT, 1); put(8, 21, 3, K.PORTAL, 0);
+
+    // D: ramp from the plateau onto the high terrace
+    tag(17, 21, TAG.VEIN); put(17, 21, 3, K.MINE, 0);
+    put(18, 21, 3, K.BELT, 0); put(19, 21, 3, K.RAMP, 0);
+    put(20, 21, 4, K.BELT, 0); put(21, 21, 4, K.FURNACE, 0);
+    put(22, 21, 4, K.BELT, 0); put(23, 21, 4, K.PORTAL, 0);
+    G.rebuildTopology(s);
+  }
+
+  // ---- pressure scene (?scene=pressure, spec section 3) -------------------------
+  // One serpentine of 27 rows snakes across the island and 54 miners pour onto it from the two
+  // free edges, while a single furnace at the end is the bottleneck. Inflow is ten times the sink,
+  // so every belt packs to the 0.25 m minimum gap and the frame ends up carrying over 2000 items.
+  function buildPressure(sim) {
+    const s = sim.s, G = AF.GRID;
+    const at = (x, y, z) => x + L.GRID_X * (y + L.GRID_Y * z);
+    const put = (x, y, z, kind, r) => { s.cellKind[at(x, y, z)] = kind | ((r || 0) << 4); };
+    G.flatten(s, 1, 0, 30, 30, 3);
+    for (let i = 0; i < 27; i++) {
+      const y = 1 + i, westEnd = (i & 1) === 1;
+      for (let x = 2; x <= 28; x++) put(x, y, 3, K.BELT, westEnd ? 2 : 0);
+      put(westEnd ? 2 : 28, y, 3, K.BELT, 1);          // the turn that feeds the next row
+      s.terrainTag[y * L.GRID_X + (westEnd ? 29 : 1)] = TAG.VEIN;
+      put(westEnd ? 29 : 1, y, 3, K.MINE, westEnd ? 2 : 0);
+    }
+    put(28, 28, 3, K.FURNACE, 0);
+    put(29, 28, 3, K.PORTAL, 0);
+    // Fluids stay busy as well: one water run cools the bottleneck furnace, one water and one
+    // aether run end in a closed cell so the solver has to hold pressure in a full network.
+    const tag = (x, y, t) => { s.terrainTag[y * L.GRID_X + x] = t; };
+    tag(25, 29, TAG.SPRING); put(25, 29, 3, K.PUMP, 0);
+    for (let x = 26; x <= 27; x++) put(x, 29, 3, K.PIPE, 0);
+    put(28, 29, 3, K.PIPE, 3);                     // turns south into the furnace
+    tag(1, 0, TAG.SPRING); put(1, 0, 3, K.PUMP, 0);
+    for (let x = 2; x <= 14; x++) put(x, 0, 3, K.PIPE, 0);
+    tag(16, 30, TAG.GEYSER); put(16, 30, 3, K.PUMP, 0);
+    for (let x = 17; x <= 24; x++) put(x, 30, 3, K.PIPE, 0);
+    G.rebuildTopology(s);
+  }
+
+  // ---- picking and the ghost ---------------------------------------------------
+  function toNdc(ev) {
+    const b = canvas.getBoundingClientRect();
+    mouse.nx = ((ev.clientX - b.left) / b.width) * 2 - 1;
+    mouse.ny = 1 - ((ev.clientY - b.top) / b.height) * 2;
+    mouse.has = true;
+  }
+
+  function updateGhost() {
+    if (!mouse.has || mouse.drag) { ren.ghostCell = -1; return; }
+    const p = AF.RAYCAST.pick(sim.s, AF.RAYCAST.makeRay(cam, mouse.nx, mouse.ny, ray));
+    const gx = p[3], gy = p[4], gz = p[5];
+    if (p[8] === 0 || gx < 0 || gy < 0 || gz < 0 ||
+        gx >= L.GRID_X || gy >= L.GRID_Y || gz >= L.GRID_Z) { ren.ghostCell = -1; return; }
+    const c = gx + L.GRID_X * (gy + L.GRID_Y * gz);
+    ren.ghostCell = c;
+    const taken = (sim.s.cellKind[c] & 15) !== 0;
+    ren.ghostKind = shiftKey && taken ? (sim.s.cellKind[c] & 15) : PALETTE[slot];
+    ren.ghostRot = shiftKey && taken ? (sim.s.cellKind[c] >> 4) : rot;
+    reason = shiftKey ? (taken ? 0 : 8) : AF.GRID.canBuild(sim.s, c, PALETTE[slot], rot);
+    AF.RENDER.setGhostTint(ren, reason === 0);
+  }
+
+  function act() {
+    const c = ren.ghostCell;
+    if (c < 0) return;
+    if (shiftKey) { AF.SIM.remove(sim, c); return; }
+    if (reason === 0) AF.SIM.build(sim, c, PALETTE[slot], rot);
+  }
+
+  // ---- input -------------------------------------------------------------------
+  function bindInput() {
+    canvas.addEventListener('pointerdown', (ev) => {
+      toNdc(ev); updateGhost();
+      if (ev.button === 2) mouse.drag = 1;
+      else if (ev.button === 1) mouse.drag = 2;
+      else if (ev.button === 0) act();
+      mouse.lx = ev.clientX; mouse.ly = ev.clientY;
+      if (canvas.setPointerCapture) canvas.setPointerCapture(ev.pointerId);
+      ev.preventDefault();
+    });
+    canvas.addEventListener('pointermove', (ev) => {
+      const dx = ev.clientX - mouse.lx, dy = ev.clientY - mouse.ly;
+      mouse.lx = ev.clientX; mouse.ly = ev.clientY;
+      if (mouse.drag === 1) AF.CAMERA.orbit(cam, dx, dy);
+      else if (mouse.drag === 2) AF.CAMERA.pan(cam, dx, dy);
+      toNdc(ev);
+    });
+    window.addEventListener('pointerup', () => { mouse.drag = 0; });
+    canvas.addEventListener('wheel', (ev) => {
+      toNdc(ev);
+      AF.CAMERA.zoom(cam, ev.deltaY > 0 ? 1 : -1);
+      ev.preventDefault();
+    }, { passive: false });
+    canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    window.addEventListener('keydown', (ev) => {
+      shiftKey = ev.shiftKey;
+      const code = ev.code;
+      if (code === 'KeyR') rot = (rot + 1) & 3;
+      else if (code === 'KeyE') slot = (slot + 1) % PALETTE.length;
+      else if (code === 'KeyQ') slot = (slot + PALETTE.length - 1) % PALETTE.length;
+      else if (code === 'KeyV') ren.shadowOn = ren.shadowOn ? 0 : 1;
+      else if (code === 'KeyX') { updateGhost(); if (ren.ghostCell >= 0) AF.SIM.remove(sim, ren.ghostCell); }
+      else if (code.indexOf('Digit') === 0) {
+        const n = Number(code.charAt(5));
+        if (n >= 1 && n <= 9) slot = n - 1;
+        else if (n === 0) slot = 9;
+        else return;
+      } else return;
+      ev.preventDefault();
+    });
+    window.addEventListener('keyup', (ev) => { shiftKey = ev.shiftKey; });
+  }
+
+  // ---- hud ---------------------------------------------------------------------
+  function percentile(p) {
+    const n = ringFill;
+    if (n === 0) return 0;
+    for (let i = 0; i < n; i++) sorted[i] = ring[i];
+    for (let i = 1; i < n; i++) {                     // insertion sort, n <= 256
+      const v = sorted[i];
+      let j = i - 1;
+      while (j >= 0 && sorted[j] > v) { sorted[j + 1] = sorted[j]; j--; }
+      sorted[j + 1] = v;
+    }
+    return sorted[(p * (n - 1)) | 0];
+  }
+
+  const pickCell = new Int32Array(3);
+  function cellText() {
+    if (ren.ghostCell < 0) return '';
+    const c = ren.ghostCell;
+    pickCell[0] = c % L.GRID_X;
+    pickCell[1] = ((c / L.GRID_X) | 0) % L.GRID_Y;
+    pickCell[2] = (c / (L.GRID_X * L.GRID_Y)) | 0;
+    return '   @ ' + pickCell[0] + ',' + pickCell[1] + ',' + pickCell[2];
+  }
+
+  function updateHud(now) {
+    let sum = 0;
+    for (let i = 0; i < ringFill; i++) sum += ring[i];
+    api.cpuP95 = percentile(0.95);
+    show('Aether Forge ' + api.version + '   ' + fps.toFixed(0) + ' fps   cpu ' +
+      (sum / (ringFill || 1)).toFixed(2) + ' / p95 ' + api.cpuP95.toFixed(2) +
+      ' ms   draw ' + ren.drawsLast + '\n' +
+      'tick ' + sim.tick + ' (' + (sim.tick / L.TPS).toFixed(1) + ' s)   items ' + api.items +
+      '   machines ' + sim.s.listCount[2] + '   nets ' + sim.s.netCount[0] +
+      '   passes ' + sim.passesLast + '\n' +
+      (shiftKey ? 'shift-click removes' : NAMES[slot] + '  rot ' + rot) +
+      '   -> ' + REASONS[reason] + cellText() + '\n' +
+      'right drag orbit   middle drag pan   wheel zoom   1-9 / Q E select   R rotate   ' +
+      'shift-click remove   X remove   V shadows');
+    hudAt = now;
+  }
+
+  // ---- frame -------------------------------------------------------------------
+  function frame(now) {
+    const t0 = performance.now();
+    let dt = (now - last) * 0.001;
+    last = now;
+    if (!(dt > 0)) dt = 0.001;
+    if (dt > 0.25) dt = 0.25;
+    acc += dt;
+    if (api.freeze) {
+      acc = 0;                         // frozen frame: same sim state, same clock, pixel stable
+    } else {
+      while (acc >= DT) {
+        AF.RENDER.snapshotPrev(ren);
+        AF.SIM.step(sim);
+        acc -= DT;
+      }
+      gameT += dt;
+    }
+    AF.CAMERA.update(cam, dt);
+    updateGhost();
+    AF.RENDER.frame(ren, cam, gameT, acc / DT);
+
+    api.frames++;
+    api.tick = sim.tick;
+    api.draws = ren.drawsLast;
+    api.items = AF.SIM.countItems(sim);
+    const cost = performance.now() - t0;
+    api.cpuMs = cost;
+    ring[ringAt] = cost;
+    ringAt = (ringAt + 1) % RING;
+    if (ringFill < RING) ringFill++;
+    if (now - fpsAt >= 500) {
+      fps = (api.frames - framesMark) / ((now - fpsAt) * 0.001);
+      fpsAt = now; framesMark = api.frames;
+    }
+    if (now - hudAt >= 250) updateHud(now);
+    requestAnimationFrame(frame);
   }
 
   async function bootup() {
@@ -1355,41 +3704,38 @@
       show('Aether Forge ' + api.version + '\nWebGPU unavailable - Chrome/Edge 158 with WebGPU is required');
       return;
     }
-    let device = null;
     try {
-      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-      if (!adapter) throw new Error('no adapter');
-      api.adapter = (adapter.info && (adapter.info.device || adapter.info.description)) || '';
-      device = await adapter.requestDevice();
-    } catch (e) {
-      api.gpu = 'unavailable';
-      show('Aether Forge ' + api.version + '\nWebGPU request failed: ' + e.message);
-      return;
-    }
-    const ctx = canvas.getContext('webgpu');
-    const format = navigator.gpu.getPreferredCanvasFormat();
-    ctx.configure({ device: device, format: format, alphaMode: 'opaque' });
-    api.gpu = 'ok';
-    api.device = device;
-    api.format = format;
-    api.ctx = ctx;
-    show('Aether Forge ' + api.version + '\nWebGPU ready' + (api.adapter ? ' - ' + api.adapter : ''));
-
-    function frame() {
-      const e = device.createCommandEncoder();
-      const pass = e.beginRenderPass({
-        colorAttachments: [{
-          view: ctx.getCurrentTexture().createView(),
-          clearValue: { r: 0.02, g: 0.03, b: 0.05, a: 1 },
-          loadOp: 'clear', storeOp: 'store'
-        }]
-      });
-      pass.end();
-      device.queue.submit([e.finish()]);
-      api.frames++;
+      gpu = await AF.GPU.create(canvas);
+      api.adapter = gpu.info ? (gpu.info.device || gpu.info.description || '') : '';
+      sim = AF.SIM.create(20261208);
+      // A scene is picked once at boot from the URL; nothing else may read location at runtime.
+      const scene = typeof location !== 'undefined' && location.search.indexOf('pressure') >= 0
+        ? 'pressure' : 'showcase';
+      if (scene === 'pressure') buildPressure(sim); else buildShowcase(sim);
+      api.scene = scene;
+      const assets = AF.RENDER.makeAssets(sim);
+      AF.GPU.init(gpu, assets);
+      ren = AF.RENDER.attach(gpu, sim, assets);
+      ren.ghostOn = 1;
+      cam = AF.CAMERA.create();
+      cam.tx = 12; cam.ty = 13; cam.tz = 3.4; cam.dist = 30; cam.yaw = 126; cam.pitch = 32;
+      if (scene === 'pressure') { cam.tx = 16; cam.ty = 15; cam.tz = 3; cam.dist = 44; cam.pitch = 54; }
+      // warm the world up so the first rendered frame is already a running factory
+      const warm = scene === 'pressure' ? 2400 : 600;
+      for (let i = 0; i < warm; i++) AF.SIM.step(sim);
+      bindInput();
+      api.debug = { ren: ren, cam: cam, gpu: gpu, sim: sim };
+      api.gpu = 'ok';
+      if (boot && boot.classList) boot.classList.add('live');
+      last = performance.now();
+      fpsAt = last;
       requestAnimationFrame(frame);
+    } catch (e) {
+      api.gpu = 'failed';
+      api.error = String(e && e.message ? e.message : e);
+      api.errorStack = String(e && e.stack ? e.stack.split('\n').slice(0, 4).join(' / ') : '');
+      show('Aether Forge ' + api.version + '\nWebGPU init failed: ' + api.error);
     }
-    requestAnimationFrame(frame);
   }
 
   if (typeof window !== 'undefined') window.addEventListener('DOMContentLoaded', bootup);

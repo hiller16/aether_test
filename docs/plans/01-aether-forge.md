@@ -161,21 +161,21 @@ aether/
 | bpRot | Uint8Array | 1024 | 1024 | logic |
 | selMask | Uint8Array | 8192 | 8192 | logic |
 | _subtotal_ | | | 14336 | logic |
-| itemInst | Float32Array | 32768 | 131072 | render |
-| partInst | Float32Array | 65536 | 262144 | render |
-| rockInst | Float32Array | 16384 | 65536 | render |
-| cloudInst | Float32Array | 4096 | 16384 | render |
-| prevPos | Float32Array | 12288 | 49152 | render |
-| _subtotal_ | | | 524288 | render |
+| itemInst | Float32Array | 49152 | 196608 | render |
+| partInst | Float32Array | 98304 | 393216 | render |
+| rockInst | Float32Array | 24576 | 98304 | render |
+| cloudInst | Float32Array | 6144 | 24576 | render |
+| prevDist | Float32Array | 32768 | 131072 | render |
+| _subtotal_ | | | 843776 | render |
 | terrainH | Uint8Array | 1024 | 1024 | boot |
 | terrainTag | Uint8Array | 1024 | 1024 | boot |
 | noisePerm | Uint8Array | 512 | 512 | boot |
 | simUpload | Float32Array | 24576 | 98304 | boot |
 | perfRing | Float32Array | 2048 | 8192 | boot |
 | _subtotal_ | | | 109056 | boot |
-| TOTAL | | | 13443658 | all |
+| TOTAL | | | 13763146 | all |
 
-- **加總 13,443,658 B = 13,128.6 KiB = 12.82 MiB**，開機一次配完，每幀/每 tick 不再配置。
+- **加總 13,763,146 B = 13,440.6 KiB = 13.13 MiB**，開機一次配完，每幀/每 tick 不再配置。
 - 倒帶歷史是最大項（12,114,432 B，90.1%）：`histStore` 是 `KF_DEPTH(32) × KF_BYTES(376,912)` 的單一
   位元組區段，每 30 tick（1 遊戲秒）存一個完整關鍵影格，保留 960 tick ≥ 900 tick 的需求。
   每個關鍵影格 = 13 個 state 陣列的完整複刻（376,896 B，用開機建好的 `Uint8Array` view 直接 `set`）
@@ -392,6 +392,9 @@ AMB = 20 °C，且 T 永遠不低於 AMB
 | | TOTAL | | | 17 | 上限 30，留 13 個餘量給後續特效 |
 
 - 預設 17 個 draw call；關掉粒子 16、再關雲海 15。M6 若加特效（水面反射 +1、選取框 +1）仍 ≤ 22。
+- **M2 實測 14**（R03：135 幀 min = max = 14）：scene pass 4（地形、零件、物品、雲海）＋ shadow 3 ＋
+  sky 1 ＋ bloom 5 ＋ composite 1。其餘 3 個尚未接上：預覽幽靈 +1（滑鼠停在島上時才畫）、
+  熱浪扭曲 pass +1（M3）、粒子 +1（M6）。
 - **instancing 策略**：所有建築零件合成**一張 combined 網格**（單一 vertex buffer，每個零件佔一段），
   實例屬性帶 `partBase`（該零件在網格內的頂點偏移）與 pos/scale/quat，索引緩衝是 0..71 的固定序列
   （最複雜零件 24 三角），因此**所有建築零件共用一個 `drawIndexed`**，`instanceCount` 由 CPU 決定
@@ -412,7 +415,7 @@ AMB = 20 °C，且 T 永遠不低於 AMB
   8192 格不需要 octree，一律世界座標 step。
 - 命中第一個「有意義」的 voxel：
   1. **實心岩塊**（`z < terrainH`）或**建築格** → 回傳 `(hitCell, prevCell, faceAxis, faceSign)`；
-     放置目標 = `prevCell`（Minecraft 式貼面），所以對建築頂部或侧面都能吸附到正確的 z。
+     放置目標 = `prevCell`（Minecraft 式貼面），所以對建築頂部或側面都能吸附到正確的 z。
   2. 命中**路徑格的頂面**且工具是「疊高」→ 目標 = hitCell 正上方，讓高架能疊上去。
 - 出界（射線沒打中 voxel 體，例如打到島外的天空）→ 不顯示幽靈模型，建造無效。
 - **多高度**：DDA 本來就遍歷全部 8 層，所以 `z = terrainH + 3` 的高架吸附與地面吸附是同一支程式；

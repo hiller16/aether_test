@@ -7,16 +7,11 @@
     "prng.js",
     "grid.js",
     "sim.js",
+    "mesh.js",
     "camera.js",
     "raycast.js",
-    "mesh.js",
     "gpu.js",
-    "field.js",
     "render.js",
-    "command.js",
-    "levels.js",
-    "hud.js",
-    "audio.js",
     "main.js"
   ],
   "shaders": [
@@ -25,8 +20,6 @@
     "pbr.wgsl",
     "shadow.wgsl",
     "bloom.wgsl",
-    "distort.wgsl",
-    "composite.wgsl",
-    "field.wgsl"
+    "composite.wgsl"
   ]
 }

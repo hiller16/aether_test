@@ -38,7 +38,9 @@ function assemble() {
   const js = readList(SRC, MANIFEST.scripts);
   const wg = readList(path.join(SRC, 'shaders'), MANIFEST.shaders);
 
-  let shaderBlock = '';
+  // The shaders are plain assignments that run before src/ns.js, so they open the namespace
+  // themselves; ns.js then keeps what is already there instead of overwriting it.
+  let shaderBlock = 'globalThis.AF = globalThis.AF || { SHADERS: {} };\n';
   for (const s of wg.items) {
     shaderBlock += 'AF.SHADERS["' + s.name.replace(/\.wgsl$/, '') + '"] = `' + embedShader(s.text) + '`;\n';
   }

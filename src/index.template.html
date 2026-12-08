@@ -19,6 +19,11 @@
     background: rgba(6, 12, 20, .82); letter-spacing: .04em; white-space: pre;
   }
   #boot b { color: #8fd3ff; }
+  /* Once the renderer is up the same panel becomes the status readout in the corner. */
+  #boot.live {
+    left: 12px; top: 12px; transform: none; text-align: left;
+    font: 12px/1.55 Consolas, "Courier New", monospace; letter-spacing: 0;
+  }
 </style>
 </head>
 <body>

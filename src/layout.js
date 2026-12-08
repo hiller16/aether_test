@@ -31,7 +31,7 @@
   const MAX_PART_INST = 8192;                   // building part instances per frame
   const MAX_ROCK_INST = 2048;                   // terrain rock instances
   const MAX_CLOUD_INST = 512;                   // cloud sea billboard instances
-  const INSTANCE_BYTES = 32;                    // 8 float per instance (pos+scale+quat)
+  const INSTANCE_BYTES = 48;                    // 12 float: posScale + quat + misc (16 B aligned)
 
   // ---- GPU field --------------------------------------------------------------
   const FIELD_VOXELS = NC;                      // 1 visual voxel per logic cell
@@ -112,13 +112,16 @@
   def('selMask', 'Uint8Array', NC, 'logic', 'selection box membership scratch');
 
   // --- E. render proxies (filled once per frame, uploaded with writeBuffer) ----
-  def('itemInst', 'Float32Array', MAX_RENDER_ITEMS * (INSTANCE_BYTES / 4), 'render', 'pos+scale+quat per item');
-  def('partInst', 'Float32Array', MAX_PART_INST * (INSTANCE_BYTES / 4), 'render', 'pos+scale+quat per building part');
+  def('itemInst', 'Float32Array', MAX_RENDER_ITEMS * (INSTANCE_BYTES / 4), 'render', 'pos+quat+misc per item');
+  def('partInst', 'Float32Array', MAX_PART_INST * (INSTANCE_BYTES / 4), 'render', 'pos+quat+misc per building part');
   def('rockInst', 'Float32Array', MAX_ROCK_INST * (INSTANCE_BYTES / 4), 'render', 'terrain rock block');
   def('cloudInst', 'Float32Array', MAX_CLOUD_INST * (INSTANCE_BYTES / 4), 'render', 'cloud sea billboard');
-  // Positions of the previous tick, so a 30 Hz simulation can be interpolated at 180 Hz.
-  // Render group (not state): copying it costs one memcpy per tick, keyframes do not carry it.
-  def('prevPos', 'Float32Array', MAX_RENDER_ITEMS * 3, 'render', 'interpolation source for the item proxies');
+  // Interpolation source for a 30 Hz simulation drawn at up to 180 Hz: one float per lane slot,
+  // i.e. the lane distance of the previous tick. A world position needs (cell, dist) anyway, so
+  // storing dist is cheaper than 3 floats per item and it survives a rewind the same way --
+  // a value further away than one tick of travel (handover, teleport, keyframe load) is snapped
+  // instead of interpolated. Render group, so keyframes do not carry it.
+  def('prevDist', 'Float32Array', NI, 'render', 'previous tick lane distance, interpolated into the item proxies');
 
   // --- F. boot-time world description and measurement rings ---------------------
   def('terrainH', 'Uint8Array', GRID_X * GRID_Y, 'boot', 'terrain surface height per column');

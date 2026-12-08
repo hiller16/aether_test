@@ -1,0 +1,322 @@
+(function () {
+  'use strict';
+  // WebGPU resources: device, buffers, textures, samplers, pipelines, bind groups.
+  // Everything is created here, once, at boot; the frame loop only mutates the preallocated
+  // pass descriptors (plan section 8).
+  const AF = globalThis.AF, L = AF.LAYOUT, M = AF.MESH;
+  const W = 1920, H = 1200, SAMPLES = 4, SHADOW = 2048;
+
+  // Wraps a render pass encoder so every draw family call is counted (R03). The wrapper object
+  // itself is reused: beginRenderPass swaps the inner pass it forwards to.
+  function makeCounter() {
+    const c = { total: 0, frame: 0, frames: 0, min: 0, max: 0, byPass: {}, current: '' };
+    c.begin = function (name, pass) { c.current = name; c.inner = pass; return c; };
+    c.draw = function (vc, ic, first, base) {
+      c.total++; c.frame++; c.byPass[c.current] = (c.byPass[c.current] || 0) + 1;
+      c.inner.draw(vc, ic, first, base);
+    };
+    c.drawIndexed = function (ic, inst, first, base, vi) {
+      c.total++; c.frame++; c.byPass[c.current] = (c.byPass[c.current] || 0) + 1;
+      c.inner.drawIndexed(ic, inst, first, base, vi);
+    };
+    c.end = function () { c.inner.end(); };
+    // close() runs once per frame so R03 can assert on the worst frame, not an average
+    c.close = function () {
+      c.frames++;
+      if (c.min === 0 || c.frame < c.min) c.min = c.frame;
+      if (c.frame > c.max) c.max = c.frame;
+    };
+    c.reset = function () {
+      c.total = 0; c.frames = 0; c.min = 0; c.max = 0;
+      for (const k in c.byPass) delete c.byPass[k];
+    };
+    return c;
+  }
+
+  function shader(name) {
+    return AF.SHADERS.common + '\n' + AF.SHADERS[name];
+  }
+
+  const instanceLayout = {
+    arrayStride: L.INSTANCE_BYTES,
+    stepMode: 'instance',
+    attributes: [
+      { shaderLocation: 4, offset: 0, format: 'float32x4' },
+      { shaderLocation: 5, offset: 16, format: 'float32x4' },
+      { shaderLocation: 6, offset: 32, format: 'float32x4' }
+    ]
+  };
+
+  async function create(canvas) {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('no WebGPU adapter');
+    const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
+    const device = await adapter.requestDevice({
+      requiredLimits: {
+        maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+        maxVertexAttributes: 8
+      }
+    });
+    const ctx = canvas.getContext('webgpu');
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device: device, format: format, alphaMode: 'opaque' });
+    const gpu = { device: device, adapter: adapter, ctx: ctx, format: format, info: info, draws: makeCounter(), errors: [] };
+    device.onuncapturederror = (e) => {
+      if (gpu.errors.length < 8) gpu.errors.push((e.error && e.error.message) || String(e));
+    };
+    return gpu;
+  }
+
+  // assets: { geom, index, textures: [{name,size,data,rg}], perm: Uint32Array(128), mats: MATERIALS }
+  function init(gpu, assets) {
+    const device = gpu.device, q = device.queue;
+    const geomSize = assets.geom.byteLength;
+    gpu.geomBuf = device.createBuffer({ size: geomSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    q.writeBuffer(gpu.geomBuf, 0, assets.geom);
+    gpu.indexBuf = device.createBuffer({
+      size: assets.index.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST
+    });
+    q.writeBuffer(gpu.indexBuf, 0, assets.index);
+    gpu.indexCount = assets.index.length;
+    gpu.partBase = assets.base;
+    gpu.partStride = assets.stride;
+
+    const ib = (bytes, extra) => device.createBuffer({
+      size: Math.max(16, bytes), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | (extra || 0)
+    });
+    gpu.bufPart = ib(L.MAX_PART_INST * L.INSTANCE_BYTES);
+    gpu.bufItem = ib(L.MAX_RENDER_ITEMS * L.INSTANCE_BYTES);
+    gpu.bufRock = ib(L.MAX_ROCK_INST * L.INSTANCE_BYTES);
+    gpu.bufCloud = ib(L.MAX_CLOUD_INST * L.INSTANCE_BYTES);
+
+    gpu.uboScene = device.createBuffer({ size: 288, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    gpu.uboMats = device.createBuffer({ size: 576, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    gpu.uboPerm = device.createBuffer({ size: 512, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    q.writeBuffer(gpu.uboPerm, 0, assets.perm);
+    gpu.scene = new Float32Array(72);            // Scene is 288 B: 3 mat4 + 6 vec4
+    gpu.mats = new Float32Array(144);
+
+    const tex = (name, size, data, rg) => {
+      const t = device.createTexture({
+        size: [size, size], format: rg ? 'rg8unorm' : 'r8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+      });
+      q.writeTexture(
+        { texture: t }, data,
+        { bytesPerRow: size * (rg ? 2 : 1), rowsPerImage: size },
+        [size, size]);
+      return t;
+    };
+    gpu.tex = {};
+    for (const t of assets.textures) gpu.tex[t.name] = tex(t.name, t.size, t.data, t.rg);
+
+    gpu.sampler = device.createSampler({
+      magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
+      addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 4
+    });
+    gpu.shadowSampler = device.createSampler({
+      compare: 'less', magFilter: 'nearest', minFilter: 'nearest'
+    });
+
+    gpu.shadowView = (() => {
+      gpu.shadowTex = device.createTexture({
+        size: [SHADOW, SHADOW], format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+      });
+      return gpu.shadowTex.createView();
+    })();
+
+    gpu.hdrMs = device.createTexture({
+      size: [W, H], sampleCount: SAMPLES, format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT
+    });
+    gpu.hdrMsDepth = device.createTexture({
+      size: [W, H], sampleCount: SAMPLES, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT
+    });
+    gpu.hdr = device.createTexture({
+      size: [W, H], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    gpu.hdrView = gpu.hdr.createView();
+    gpu.hdrMsView = gpu.hdrMs.createView();
+    gpu.hdrMsDepthView = gpu.hdrMsDepth.createView();
+
+    // Bloom chain: two sizes, ping-ponged so that no pass ever samples what it writes.
+    // bright -> bl0(480) -> bs0(240) -> bs1(240) -> bl1(480) -> bl0(480) -> composite
+    const blt = (name, w, h) => {
+      gpu[name] = device.createTexture({
+        size: [w, h], format: 'rgba16float',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+      });
+      gpu[name + 'View'] = gpu[name].createView();
+    };
+    gpu.bloomW = 480; gpu.bloomH = 300; gpu.smallW = 240; gpu.smallH = 150;
+    blt('bl0', 480, 300); blt('bl1', 480, 300); blt('bs0', 240, 150); blt('bs1', 240, 150);
+
+    const bgLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        // perm is read by the shared noise helpers, which both vertex and fragment stages call
+        { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }
+      ]
+    });
+    gpu.bindGroup = device.createBindGroup({
+      layout: bgLayout,
+      entries: [
+        { binding: 0, resource: { buffer: gpu.uboScene } },
+        { binding: 1, resource: { buffer: gpu.uboMats } },
+        { binding: 2, resource: gpu.shadowView },
+        { binding: 3, resource: gpu.shadowSampler },
+        { binding: 4, resource: gpu.tex.rockNoise.createView() },
+        { binding: 5, resource: gpu.tex.detailNoise.createView() },
+        { binding: 6, resource: gpu.tex.cloudNoise.createView() },
+        { binding: 7, resource: gpu.sampler },
+        { binding: 8, resource: { buffer: gpu.uboPerm } },
+        { binding: 9, resource: gpu.hdrView },
+        { binding: 10, resource: gpu.sampler },
+        { binding: 11, resource: { buffer: gpu.geomBuf } }
+      ]
+    });
+    // A pass may not sample a texture it is also writing. The shared bind group therefore gets two
+    // small variants: one with a dummy in the shadow slot (used by the shadow pass) and one with a
+    // dummy in the HDR slot (used by the passes that resolve into hdr).
+    gpu.dummyDepth = device.createTexture({
+      size: [4, 4], format: 'depth24plus', usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    gpu.dummyHdr = device.createTexture({
+      size: [4, 4], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    const variant = (shadowSlot, hdrSlot, bloomSlot) => device.createBindGroup({
+      layout: bgLayout,
+      entries: [
+        { binding: 0, resource: { buffer: gpu.uboScene } },
+        { binding: 1, resource: { buffer: gpu.uboMats } },
+        { binding: 2, resource: shadowSlot },
+        { binding: 3, resource: gpu.shadowSampler },
+        { binding: 4, resource: gpu.tex.rockNoise.createView() },
+        { binding: 5, resource: gpu.tex.detailNoise.createView() },
+        { binding: 6, resource: bloomSlot || gpu.tex.cloudNoise.createView() },
+        { binding: 7, resource: gpu.sampler },
+        { binding: 8, resource: { buffer: gpu.uboPerm } },
+        { binding: 9, resource: hdrSlot },
+        { binding: 10, resource: gpu.sampler },
+        { binding: 11, resource: { buffer: gpu.geomBuf } }
+      ]
+    });
+    gpu.bgShadow = variant(gpu.dummyDepth.createView(), gpu.dummyHdr.createView());
+    gpu.bgWrite = variant(gpu.shadowView, gpu.dummyHdr.createView());
+    gpu.bgRead = variant(gpu.shadowView, gpu.hdrView);
+    // One bind group per bloom source: binding 9 is the sampled texture, and the composite gets
+    // the finished bloom in binding 6 next to the HDR scene in binding 9.
+    gpu.bgBloom0 = variant(gpu.dummyDepth.createView(), gpu.bl0View);
+    gpu.bgBloom1 = variant(gpu.dummyDepth.createView(), gpu.bl1View);
+    gpu.bgBloomS0 = variant(gpu.dummyDepth.createView(), gpu.bs0View);
+    gpu.bgBloomS1 = variant(gpu.dummyDepth.createView(), gpu.bs1View);
+    gpu.bgComposite = variant(gpu.dummyDepth.createView(), gpu.hdrView, gpu.bl0View);
+    gpu.bgLayout = bgLayout;
+
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bgLayout] });
+    gpu.pipelineLayout = pipelineLayout;
+
+    const depthState = { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' };
+    const depthReadOnly = { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' };
+    const blendAlpha = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }
+    };
+    const HDR = { format: 'rgba16float', samples: SAMPLES };
+    const HALF = { format: 'rgba16float' };
+
+    // Winding of the procedural quads is not guaranteed everywhere, so nothing is culled and the
+    // fragment shader flips the normal towards the viewer instead.
+    const mk = (name, vs, fs, targets, depth, msaa, instanced) => device.createRenderPipeline({
+      layout: pipelineLayout,
+      vertex: {
+        module: device.createShaderModule({ code: shader(name) }), entryPoint: vs,
+        buffers: instanced === false ? [] : [instanceLayout]
+      },
+      fragment: fs ? {
+        module: device.createShaderModule({ code: shader(name) }), entryPoint: fs, targets: targets
+      } : undefined,
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: depth,
+      multisample: msaa ? { count: SAMPLES } : { count: 1 }
+    });
+
+    gpu.pipes = {
+      shadowParts: mk('shadow', 'vsParts', null, null, depthState, false),
+      shadowRock: mk('shadow', 'vsRock', null, null, depthState, false),
+      opaque: mk('pbr', 'vsParts', 'fsPbr', [HDR], depthState, true),
+      rock: mk('pbr', 'vsRock', 'fsPbr', [HDR], depthState, true),
+      cloud: mk('pbr', 'vsCloud', 'fsCloud', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
+      ghost: mk('pbr', 'vsParts', 'fsGhost', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
+      sky: mk('sky', 'vsSky', 'fsSky', [HDR], undefined, true, false),
+      bloomBright: mk('bloom', 'vsFs', 'fsBright', [HALF], undefined, false, false),
+      bloomDownH: mk('bloom', 'vsFs', 'fsDownH', [HALF], undefined, false, false),
+      bloomDownV: mk('bloom', 'vsFs', 'fsDownV', [HALF], undefined, false, false),
+      bloomUpH: mk('bloom', 'vsFs', 'fsUpH', [HALF], undefined, false, false),
+      bloomUpV: mk('bloom', 'vsFs', 'fsUpV', [HALF], undefined, false, false),
+      composite: mk('composite', 'vsComposite', 'fsComposite', [{ format: gpu.format }], undefined, false, false)
+    };
+
+    // preallocated pass descriptors, the frame loop only rewrites the views
+    gpu.descShadow = {
+      label: 'shadow', colorAttachments: [],
+      depthStencilAttachment: { view: gpu.shadowView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' }
+    };
+    gpu.descSky = {
+      label: 'sky',
+      colorAttachments: [{ view: gpu.hdrMsView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }]
+    };
+    gpu.descScene = {
+      label: 'scene',
+      colorAttachments: [{ view: gpu.hdrMsView, resolveTarget: gpu.hdrView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'load', storeOp: 'discard' }],
+      depthStencilAttachment: { view: gpu.hdrMsDepthView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' }
+    };
+    gpu.descPost = { label: 'composite', colorAttachments: [{ view: null, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }] };
+    // Bloom targets. descBloom0 is used twice (the bright pass and the last upsample both
+    // write bl0), which is fine because the passes never overlap.
+    const pass = (label, view) => ({
+      label: label,
+      colorAttachments: [{ view: view, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }]
+    });
+    gpu.descBloom0 = pass('bloomBright', gpu.bl0View);
+    gpu.descBloom1 = pass('bloomUpH', gpu.bl1View);
+    gpu.descSmall0 = pass('bloomDownH', gpu.bs0View);
+    gpu.descSmall1 = pass('bloomDownV', gpu.bs1View);
+    return gpu;
+  }
+
+  // Materials and the ambient/fog/ghost block, written once into the staging array.
+  function uploadMaterials(gpu, materials, ambient, fog, ghost) {
+    const m = gpu.mats;
+    for (let i = 0; i < 16; i++) {
+      const s = materials[i];
+      m[i * 4] = s[0]; m[i * 4 + 1] = s[1]; m[i * 4 + 2] = s[2]; m[i * 4 + 3] = s[3];
+      m[64 + i * 4] = s[4]; m[64 + i * 4 + 1] = s[5]; m[64 + i * 4 + 2] = s[6]; m[64 + i * 4 + 3] = s[7];
+    }
+    m[128] = ambient[0]; m[129] = ambient[1]; m[130] = ambient[2]; m[131] = ambient[3];
+    m[132] = fog[0]; m[133] = fog[1]; m[134] = fog[2]; m[135] = fog[3];
+    m[136] = ghost[0]; m[137] = ghost[1]; m[138] = ghost[2]; m[139] = ghost[3];
+    gpu.device.queue.writeBuffer(gpu.uboMats, 0, m);
+  }
+
+  function uploadScene(gpu) {
+    gpu.device.queue.writeBuffer(gpu.uboScene, 0, gpu.scene);
+  }
+
+  const GPU = {
+    create: create, init: init, makeCounter: makeCounter,
+    uploadMaterials: uploadMaterials, uploadScene: uploadScene,
+    W: W, H: H, SAMPLES: SAMPLES, SHADOW: SHADOW
+  };
+  AF.GPU = GPU;
+  if (typeof module !== 'undefined' && module.exports) module.exports = GPU;
+})();

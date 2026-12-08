@@ -113,7 +113,8 @@ async function launch(opts = {}) {
   const pending = new Map();
   rec.pending = () => [...pending.values()]
     .map(p => p.method + ' for ' + Math.round((Date.now() - p.t0) / 1000) + 's');
-  const b = { errors: [], warnings: [], pageErrors: [], width, height, pid: proc.pid };
+  const b = { errors: [], warnings: [], pageErrors: [], requests: [], onEvent: null,
+    width, height, pid: proc.pid };
   // a dead socket must not leave the tool waiting for answers that can never come
   const dropPending = why => {
     for (const [id, p] of [...pending]) { pending.delete(id); p.rej(new Error(why)); }
@@ -159,7 +160,10 @@ async function launch(opts = {}) {
       else if (p.type === 'warning') b.warnings.push(txt);
     } else if (m.method === 'Log.entryAdded' && p.entry && p.entry.level === 'error') {
       b.errors.push('browser: ' + p.entry.text);
+    } else if (m.method === 'Network.requestWillBeSent') {
+      b.requests.push(p.request ? p.request.url : '?');
     }
+    if (b.onEvent) b.onEvent(m.method, p);
   };
   await send('Runtime.enable'); await send('Log.enable'); await send('Page.enable');
   await send('Emulation.setDeviceMetricsOverride',

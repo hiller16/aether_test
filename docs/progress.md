@@ -2,15 +2,16 @@
 
 ## 0. 現在在哪
 
-**M1 邏輯核心完成**（A01–A26 + W02 + Z01/Z02 全綠），tag `aether-m1`。下一步 M2 基本渲染。
+**M2 基本渲染完成**（R 組 19 條全綠，`node tests/verify.js --full` 109/109），tag `aether-m2`。
+下一步 M3 GPU 場模擬（compute 流體/熱、管線發光、熱浪扭曲、bloom 已先完成）。
 
 | 里程碑 | 狀態 |
 |---|---|
 | 階段一 計畫（`docs/plans/01-aether-forge.md`） | 完成 |
 | 階段二 驗收標準（`docs/acceptance.md`） | 完成（90 條，八組） |
 | 階段三 自審（`docs/reviews/selfreview-01.md`） | 完成（F01–F25） |
-| M1 邏輯核心 | **完成**（54 條邏輯斷言 + Z01/Z02，`npm test` 89/89） |
-| M2 基本渲染 | 未開始 |
+| M1 邏輯核心 | **完成**（54 條邏輯斷言 + Z01/Z02，`npm test` 90/90） |
+| M2 基本渲染 | **完成**（R 組 19 條，`--full` 109/109，每幀 14 draw call） |
 | M3 GPU 場模擬 | 未開始 |
 | M4 倒帶與藍圖 | 未開始 |
 | M5 關卡與介面 | 未開始 |
@@ -87,15 +88,94 @@
 6. **流體阻力邊數**：N 格管連到匯是 `N+1` 條邊 → 解析解是 `min(CAP, P/(N+1))`，
    計畫 §7.2/§12.1 與驗收 A21 已同步（原本寫 `P/N`、以及 40/27/20 u/s 那組預測數字）。
 
-## 3. 下一步（M2 的起手）
+## 3. M2 做了什麼（基本渲染）
 
-1. `src/camera.js`（軌道攝影機：右鍵旋轉、中鍵平移、滾輪縮放）＋ `src/raycast.js`（DDA，含高度與高架）。
-2. `src/mesh.js`：程序化幾何（建築零件、岩塊、雲海）與噪聲紋理；`tools/` 沿用 `build.js` 串接。
-3. `src/gpu.js` + `src/shaders/*.wgsl`：shadow → sky → scene（instanced）→ bloom → distort → composite，
-   目標每幀 17 個 draw call（計畫 §8 的表）。
-4. `src/main.js` 接上 `AF.SIM`：固定步長累積 tick + 渲染插值（`prevPos`），放置預覽幽靈模型。
-5. `tests/browser.js`（R 組）＋ `verify.js --full`：draw call 計數、解析度、零網路請求。
-6. 里程碑結束：全綠 → commit → tag `aether-m2` → 更新本檔。
+1. `src/mesh.js`：25 個程序化零件（甲板、護欄、滾輪、支柱、採礦機底座／鑽頭、熔爐本體／煙囪／爐口、
+   線圈、管道／管內流體、幫浦／活塞、環、核心、面板、分流／合流頂、墜管、升降機軸／車廂、岩塊、
+   物品、雲海四邊形）合成**一張 combined 網格**；`buildPartLists()` 把 14 種建築展開成
+   kind × 8 slot × 8 float 的零件表（單一 `drawIndexed`，實例帶 `partBase`）；`genIsland()` 由種子
+   地形擠出岩塊；`genTextures()` 開機 bake `rockNoise`／`cloudNoise` 256、`detailNoise`／`rockNormal` 128。
+2. `src/camera.js`：軌道攝影機（右鍵旋轉、中鍵平移、滾輪縮放，90 ms 指數平滑**只影響渲染**）；
+   太陽正交 box 以 texel 對齊，陰影不會爬行。
+3. `src/raycast.js`：3D DDA（Amanatides & Woo），同一迴圈處理地面、崖壁、屋頂與高架，回傳
+   命中格 + 可放置格 + 面軸，結果寫進模組級 `Int32Array`。
+4. `src/gpu.js`：adapter/device、combined 網格與全部實例 buffer、管線（shadow / pbr / cloud /
+   ghost / bloom / composite / sky）、sampler、`depth24plus` 2048² 陰影貼圖、MSAA 4× HDR、
+   bind group 全在開機建好；`makeCounter()` 包膜 encoder 統計每幀 draw call（`min`/`max`/逐 pass）。
+5. `src/shaders/`：`common.wgsl`（四元數、噪聲、PBR、陰影、tonemap）、`shadow.wgsl`、
+   `pbr.wgsl`（scene + cloud + ghost）、`sky.wgsl`、`bloom.wgsl`、`composite.wgsl`。
+6. `src/render.js`：每幀 shadow(3) → sky(1) → scene(4) → bloom(5) → composite(1) = **14 draw**；
+   `snapshotPrev()` 存上一 tick 位置給渲染插值；`buildClouds()` 的雲片帶 per-instance 亮度與
+   silhouette seed；`updateSceneUniform()` 只改預建 uniform 的欄位。
+7. `src/main.js`：固定步長累積（30 TPS）與渲染插值分離；左鍵放置／shift+左鍵與 X 拆除、
+   1–9 與 Q/E 換建築、R 旋轉、V 切陰影；`?scene=pressure` 壓力場景（27 排蛇形 + 27 台採礦機 +
+   單熔爐瓶頸 + 3 組流體網路）；HUD 每秒 ≤ 4 次；`__aether` 測試介面（`project()`／`pick()`／
+   `freeze`／`debug.*`）。
+8. `tests/browser.js`：R 組 19 條（R01–R08、R10–R14、R16），由 `verify.js --full` 串起來跑。
+9. `tools/png.js`、`tools/sheet.js`（複製自 orbit 並改路徑）：不看圖也能算的畫面統計與總覽圖。
+
+### 3.1 M2 驗證（實際跑過的指令與輸出）
+
+| 指令 | 結果 |
+|---|---|
+| `node tools/build.js` | `dist/index.html raw 171599 B (167.6 KiB) / gzip 51839 B`、`index.min.html raw 95170 B / gzip 35034 B` |
+| `node tools/check.js` | 9 項全 ok（自含、無第三方、無 TODO、原生 WebGPU、無 WebGL、raw/gzip 在預算內、min 版較小） |
+| `node tests/browser.js` | `# 19/19 passed`（R01–R08、R10–R14、R16；R09/R15 尚未接） |
+| `node tests/verify.js --full` | `# 109/109 passed (with browser)` |
+| workspace 根 `npm test` | `90 passed, 0 failed`（harness 自動驗收） |
+
+R 組的關鍵數字（門檻寫在 `docs/acceptance.md`）：
+
+- **R03 draw call**：135 幀 `min = max = 14`，逐 pass `shadow 3 / sky 1 / scene 4 / bloom 5 / composite 1`。
+- **R04 壓力場景**：`?scene=pressure` tick 2500 → `items 2445`、`parts 4488`、`nets 3`、每幀 14 draw、
+  CPU 1.0–1.6 ms（1280×800 視窗，未關 vsync）。
+- **R06**：`sunI` 3.4→0.68 → 全圖平均亮度 `0.770 → 0.512`（−33.5%）。
+- **R07**：95,453 個陰影像素 `142.6 vs 180.5`（**暗 21.0%**）；關掉 shadow pass 後兩幀差 `0.00%`。
+- **R08**：反應爐核心投影周圍 0–12 px `95.0→139.3`（1.47×）、14–40 px `107.9→127.4`（1.18×），
+  全圖平均只升 `158.4→159.0`。
+- **R10**：幽靈盒內合法 `g−r = +14`、非法 `g−r = −70`（分離 84），移出島外 `cell = −1`。
+- **R11**：右鍵／中鍵／滾輪的畫面平均差 `0.078 / 0.054 / 0.077`，`dist 30 → 21.4`。
+- **R12**：空甲板 z=3、高台 z=4、高架帶 z=4、反應爐本體全部命中，開闊天空為 miss。
+- **R13**：凍結後兩幀 `0.000%` 像素跳變（無 z-fighting）。
+- **R14**：雲層高度平視，畫面 32–62% 條帶亮度 std `5.9/255`、每秒變化 `0.0056`。
+- **R16**：金屬環 patch 峰值 243、接近峰值面積 6.2%；岩壁峰值 175、100%（平頂漫反射 vs 尖高光）。
+
+### 3.2 M2 找到並修掉的問題（值得寫進最終報告）
+
+1. **陰影 bias 太大**：`max(0.0016, 0.0060·(1−nDotL))` 在 1→140 的正交深度範圍裡是 11–40 個 texel，
+   把所有比甲板矮的零件全部吃掉 → 畫面幾乎看不到陰影。改成 `0.00022..0.00095`（≈1.5–6 texel），
+   R07 才量到 21%。
+2. **bloom 把雲海當發光源**：門檻 1.05 低於雲片亮度，大面積雲海被升取樣後整幅罩上白霧，島被沖淡。
+   門檻提到 1.70 另加 gain 2.0，並讓 R08 同時檢查「環域變亮 ≥1.35×」與「全圖平均 < +6%」——
+   只看環域會放過白霧。
+3. **金屬像黑洞**：PBR 的金屬項沒有 diffuse，缺環境反射時純黑。加分析式天空 + 太陽 specular 後
+   R16 才分得出金屬與岩石。
+4. **雲海是一疊方片**：world-space 取樣 + 方形 alpha，從側面看全是硬邊方塊。改成 per-puff——
+   `normal.xy` 帶 quad 局部座標做圓形衰減、`misc.w` 帶 silhouette seed、`misc.z` 帶亮度／不透明度，
+   並把 alpha 變薄讓多層堆疊出現層次。
+5. **反應爐與傳送門飄在半空**：`ring`／`core` authored 在零件原點上方 0.78 m，直接放進格子就浮著。
+   補了基座零件並把面板／環對齊。
+6. **天空不跟太陽變暗**：`sunI` 降到 20% 只讓畫面暗 15%，因為天空與環境光是常數。現在兩者都乘
+   `day = mix(0.30, 1, sunI/3.4)`（R06 實測 33.5%）。
+7. **R10 的量法會自己被干擾**：原本用全圖差分取幽靈顏色，雲海漂移也被算進去，導致 `--full`（較慢）
+   與單跑結果不同。改成只比幽靈投影附近 80×80 px 後穩定。
+
+### 3.3 尚未做（老實寫）
+
+- **R09 熱浪扭曲**、**G 組 compute**（流體／熱的 GPU 場、管線發光）：M3。
+- **R15 粒子池**（煙、火花）：M6。
+- **Z03–Z07**（Chrome 堆積、GPU 物件不重建、HUD 節流、音效節點、白名單呼叫）尚未接進 `--full`；
+  每幀零配置目前由 Z01 靜態掃描 + Z02 Node 堆積 + 程式結構保證，瀏覽器端的計數器要補。
+- 介面只有一列狀態文字（左上）；建造欄、儀表板、進度條、結算面板、教學、音效是 M5。
+- 倒帶（Z 鍵）、藍圖（框選／旋轉／貼上）是 M4；命令模式已在 M1 就綁好（`pushCommand`）。
+
+### 3.4 下一步（M3 GPU 場模擬）
+
+1. compute pipeline：`fluidStep`／`heatStep`／`emit`（計畫 §8 的 #5–#7），storage buffer 雙緩衝，
+   workgroup 大小固定並用 G04 檢查「與 workgroup 尺寸無關」。
+2. 每 tick 用 `writeBuffer` 上傳 CPU 邊界條件（流體源位置、機器溫度），**不回讀**。
+3. `distort` pass（R09）+ 讀場做管線發光與熱浪扭曲。
+4. `tests/browser.js` 加 G01–G05，並補 Z03/Z04 的瀏覽器計數器。
 
 ## 4. 接手必讀
 
