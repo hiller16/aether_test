@@ -1,0 +1,31 @@
+{
+  "template": "index.template.html",
+  "scripts": [
+    "ns.js",
+    "layout.js",
+    "prng.js",
+    "grid.js",
+    "sim.js",
+    "camera.js",
+    "raycast.js",
+    "mesh.js",
+    "gpu.js",
+    "field.js",
+    "render.js",
+    "command.js",
+    "levels.js",
+    "hud.js",
+    "audio.js",
+    "main.js"
+  ],
+  "shaders": [
+    "common.wgsl",
+    "sky.wgsl",
+    "pbr.wgsl",
+    "shadow.wgsl",
+    "bloom.wgsl",
+    "distort.wgsl",
+    "composite.wgsl",
+    "field.wgsl"
+  ]
+}

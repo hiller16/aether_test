@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>Aether Forge</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #05070c; color: #cfe3f2; overflow: hidden;
+    font: 13px/1.45 "Segoe UI", system-ui, sans-serif;
+  }
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  /* The drawing buffer is always 1920x1200; only the CSS box follows the window. */
+  canvas { display: block; image-rendering: auto; max-width: 100%; max-height: 100%; }
+  #hud { position: fixed; inset: 0; pointer-events: none; }
+  #boot {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    padding: 14px 22px; border: 1px solid #2c4257; border-radius: 8px;
+    background: rgba(6, 12, 20, .82); letter-spacing: .04em; white-space: pre;
+  }
+  #boot b { color: #8fd3ff; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="view" width="1920" height="1200"></canvas></div>
+<div id="hud"><div id="boot">Aether Forge</div></div>
+<script>
+<!--@WGSL@-->
+<!--@JS@-->
+</script>
+</body>
+</html>

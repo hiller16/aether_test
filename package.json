@@ -1,0 +1,12 @@
+{
+  "name": "aether-forge",
+  "private": true,
+  "scripts": {
+    "build": "node tools/build.js",
+    "test": "node tests/verify.js",
+    "test:fast": "node tests/verify.js --fast",
+    "test:full": "node tests/verify.js --full",
+    "test:perf": "node tests/perf.js",
+    "check": "node tools/check.js"
+  }
+}
