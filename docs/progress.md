@@ -32,14 +32,18 @@
 
 | 指令 | 結果 |
 |---|---|
-| `node tools/build.js` | `dist/index.html raw 13587 B / gzip 4892 B`、`index.min.html raw 7184 B / gzip 3283 B`、未寫出的模組清單（M1 起的 14 個檔 + 8 個 shader） |
+| `node tools/build.js` | `dist/index.html raw 13747 B (13.4 KiB) / gzip 5036 B`、`index.min.html raw 7348 B / gzip 3358 B`、未寫出的模組清單（M1 起的 14 個檔 + 8 個 shader） |
 | `node tools/check.js` | 7 項全 ok（自含、無第三方、無 TODO、WebGPU、無 WebGL、raw/gzip 在預算內、min 版較小） |
-| `node tests/logic.js` | `# 7/7 passed`（配置、位元組總和 12915712→關鍵影格 368656、LANES×SPACING=1、倒帶窗口、實例對齊、上傳大小） |
+| `node tests/logic.js` | `# 7/7 passed`（配置、位元組總和 = 表格總和、關鍵影格 368,656 B、`LANES × SPACING = 1`、倒帶窗口、實例 16 B 對齊、上傳大小 98,304 B） |
 | `node tests/verify.js` | `# 40/40 passed (fast, no browser)` |
 | workspace 根 `npm.cmd test` | `40 passed, 0 failed`（harness 自動驗收） |
+| 無頭瀏覽器開 `dist/index.html` | `gpu: ok`、`buffer: 1920x1200`、2 秒內 267 幀、`errors: none`、`warnings: none`、`__aether.layoutTotalBytes = 12997632`（與計畫 §5 同值） |
 
-註：`logic.js` 印出的 12,915,712 B 是加入 `pressPrev`／`prevPos` 之前的值，加入後由 `verify.js`
-重新核對為 12,997,632 B（表格與程式兩邊一起改，測試逐列比對）。
+- `logic.js` 的位元組總和由 `layout.js` 現算，測試與計畫 §5 逐列比對；本輪加入
+  `pressPrev`（雙緩衝，F07）與 `prevPos`（180 Hz 插值，F15）後總和為 **12,997,632 B**。
+- **行尾**：`build.js` 一律輸出 LF，並加了 `aether/.gitattributes`（`* text eol=lf`）。
+  在此之前交付檔大小會隨 checkout 的 CRLF/LF 浮動（13.6 KiB ↔ 14.0 KiB），現在固定；
+  最終報告的位元組數以檔案實際大小為準。
 
 ## 3. 下一步（M1 的起手）
 

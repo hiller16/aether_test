@@ -1,0 +1,7 @@
+# The delivered file must have one stable byte count: keep LF everywhere in this project.
+*.js   text eol=lf
+*.wgsl text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+*.csv  text eol=lf

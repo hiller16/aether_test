@@ -43,7 +43,7 @@
     try {
       const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
       if (!adapter) throw new Error('no adapter');
-      api.adapter = (adapter.info && (adapter.info.device || adapter.info.description)) || 'adapter';
+      api.adapter = (adapter.info && (adapter.info.device || adapter.info.description)) || '';
       device = await adapter.requestDevice();
     } catch (e) {
       api.gpu = 'unavailable';
@@ -57,7 +57,7 @@
     api.device = device;
     api.format = format;
     api.ctx = ctx;
-    show('Aether Forge ' + api.version + '\nWebGPU ready - ' + api.adapter);
+    show('Aether Forge ' + api.version + '\nWebGPU ready' + (api.adapter ? ' - ' + api.adapter : ''));
 
     function frame() {
       const e = device.createCommandEncoder();

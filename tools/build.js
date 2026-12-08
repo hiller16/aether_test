@@ -57,8 +57,10 @@ function assemble() {
   };
 }
 
+// Line endings are normalised to LF so the delivered byte count does not depend on
+// how the sources happened to be checked out (git autocrlf) or which editor saved them.
 function render(template, body) {
-  return template.replace('<!--@WGSL@-->', '').replace('<!--@JS@-->', body);
+  return template.replace('<!--@WGSL@-->', '').replace('<!--@JS@-->', body).replace(/\r\n/g, '\n');
 }
 
 // A generated file must parse before anyone opens it in a browser.
