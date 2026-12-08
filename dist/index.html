@@ -93,6 +93,7 @@
 
   // --- A. live state: the only arrays a keyframe has to hold --------------------
   def('cellKind', 'Uint8Array', NC, 'state', 'type id low nibble, rotation high nibble');
+  def('cellFlags', 'Uint8Array', NC, 'state', 'bit0 overheated (latched), bit1 mixed fluid, bit2 accepted an item this tick, bit3 starved');
   def('cellProg', 'Float32Array', NC, 'state', 'machine cycle progress 0..1');
   def('cellTemp', 'Float32Array', NC, 'state', 'machine temperature (C), game value');
   def('cellFluid', 'Float32Array', NC, 'state', 'fluid units held in this cell');
@@ -103,6 +104,9 @@
   def('cellLaneCount', 'Uint8Array', NC, 'state', 'occupied item lanes of this cell');
   def('itemDist', 'Float32Array', NI, 'state', '1-D distance along the belt segment');
   def('itemKind', 'Uint8Array', NI, 'state', 'item kind of the lane (0 = empty lane)');
+  // 16 counters (delivered per item kind, built, removed, discarded, peak temperature...),
+  // part of the state so a keyframe restores them and the level goals stay reproducible.
+  def('stats', 'Float32Array', 16, 'state', 'level/statistics counters, indices fixed in sim.js');
 
   const stateBytes = arrays.reduce(sumBytes, 0);
   function sumBytes(acc, a) { return a.group === 'state' ? acc + a.bytes : acc; }
@@ -115,9 +119,23 @@
   def('cellInMask', 'Uint8Array', NC, 'derived', 'bitmask of the 4/8 cells feeding this one');
   def('fluidNet', 'Int16Array', NC, 'derived', 'fluid network id, -1 outside a network');
   def('pressPrev', 'Float32Array', NC, 'derived', 'pressure solver double buffer (swap without allocating)');
-  def('queue', 'Uint16Array', NC, 'derived', 'scratch BFS queue, built once per tick');
-  def('dirty', 'Uint16Array', NC, 'derived', 'scratch dirty list, built once per tick');
-  def('passMark', 'Uint8Array', NC, 'derived', 'per-pass visit marks');
+  // Arc-length the front item of each lane wants to reach this tick (dist + speed), snapshotted
+  // once so applying it is idempotent and the fix point does not depend on visit order.
+  def('wantDist', 'Float32Array', NI, 'derived', 'desired distance for the advance fix-point');
+  def('queue', 'Uint16Array', NC, 'derived', 'scratch BFS queue for the fluid network search');
+  def('netList', 'Uint16Array', NC, 'derived', 'fluid cells grouped by network, the solver walk order');
+  // Compact per-role cell lists, rebuilt only when the topology changes: a tick then walks the
+  // cells that matter (a few hundred) instead of all 8192 cells.
+  def('listPath', 'Uint16Array', NC, 'derived', 'cells that hold item lanes: belts, ramps, chute, lift, splitter, merger, machines');
+  def('listFluid', 'Uint16Array', NC, 'derived', 'fluid cells in ascending order (the network search input)');
+  def('listMachine', 'Uint16Array', NC, 'derived', 'powered devices: mine, furnace, forge, reactor, pump, lift');
+  def('listCount', 'Uint16Array', 4, 'derived', 'entry counts of listPath, listFluid, listMachine, netList');
+  // Per fluid network (id = index here), filled by the same BFS that fills listFluid.
+  def('netStart', 'Uint16Array', 256, 'derived', 'first index of the network inside listFluid');
+  def('netSize', 'Uint16Array', 256, 'derived', 'cells in the network');
+  def('netFluid', 'Uint8Array', 256, 'derived', 'fluid type the network carries');
+  def('netFlags', 'Uint8Array', 256, 'derived', 'bit 0 = more than one source fluid (mixed, no flow)');
+  def('netCount', 'Uint16Array', 1, 'derived', 'number of fluid networks');
 
   // --- C. rewind history -------------------------------------------------------
   def('histStore', 'RawBytes', KF_DEPTH * KF_BYTES, 'history', 'keyframe ring, ' + KF_DEPTH + ' x ' + KF_BYTES + ' B');
@@ -185,6 +203,1114 @@
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = AF.LAYOUT;
+})();
+
+/* ---- src/defs.js ---- */
+(function () {
+  'use strict';
+  // Types, recipes, heat constants and the shared cell index helpers. Everything here is
+  // plain data built at load time; the simulation reads it, never writes it.
+  const AF = globalThis.AF;
+  const L = AF.LAYOUT;
+
+  const K = {
+    EMPTY: 0, MINE: 1, BELT: 2, RAMP: 3, BELT_EL: 4, SPLITTER: 5, MERGER: 6,
+    CHUTE: 7, LIFT: 8, FURNACE: 9, FORGE: 10, PIPE: 11, PUMP: 12, REACTOR: 13, PORTAL: 14
+  };
+  const ITEM = { NONE: 0, ORE: 1, PLATE: 2, CORE: 3 };
+  const FLUID = { NONE: 0, AETHER: 1, WATER: 2, MIXED: 3 };
+  const TAG = { PLAIN: 0, VEIN: 1, GEYSER: 2, SPRING: 3 };
+
+  // stats[] slots; part of the state so a rewind restores the counters with everything else.
+  const ST = {
+    DEL_ORE: 0, DEL_PLATE: 1, DEL_CORE: 2, BUILT: 3, REMOVED: 4, DISCARDED: 5,
+    PEAK_REACTOR: 6, PEAK_FORGE: 7, PEAK_FURNACE: 8, OVERHEAT: 9, MADE_ORE: 10,
+    MADE_PLATE: 11, MADE_CORE: 12, AETHER_IN: 13, WATER_IN: 14, SPARE: 15
+  };
+
+  const NAMES = ['empty', 'mine', 'belt', 'ramp', 'belt_el', 'splitter', 'merger', 'chute',
+    'lift', 'furnace', 'forge', 'pipe', 'pump', 'reactor', 'portal'];
+
+  const IS_PATH = new Uint8Array(16);
+  const IS_MACHINE = new Uint8Array(16);
+  const IS_FLUID = new Uint8Array(16);
+  const IS_FLUID_SINK = new Uint8Array(16);
+  for (const k of [K.BELT, K.RAMP, K.BELT_EL, K.SPLITTER, K.MERGER, K.CHUTE, K.LIFT]) IS_PATH[k] = 1;
+  for (const k of [K.MINE, K.FURNACE, K.FORGE, K.REACTOR]) IS_MACHINE[k] = 1;
+  for (const k of [K.PIPE, K.PUMP, K.FURNACE, K.FORGE, K.REACTOR]) IS_FLUID[k] = 1;
+  for (const k of [K.FURNACE, K.FORGE, K.REACTOR]) IS_FLUID_SINK[k] = 1;
+
+  // Recipes, indexed by building kind. cycle is in ticks (30 TPS).
+  const RECIPE = new Array(16).fill(null);
+  RECIPE[K.MINE] = { inA: ITEM.NONE, inAN: 0, fluid: FLUID.NONE, fluidN: 0, out: ITEM.ORE, outN: 1, cycle: 27, slotCap: 0 };
+  RECIPE[K.FURNACE] = { inA: ITEM.ORE, inAN: 3, fluid: FLUID.NONE, fluidN: 0, out: ITEM.PLATE, outN: 2, cycle: 60, slotCap: 6 };
+  RECIPE[K.FORGE] = { inA: ITEM.PLATE, inAN: 2, fluid: FLUID.AETHER, fluidN: 30, out: ITEM.CORE, outN: 1, cycle: 90, slotCap: 8 };
+  RECIPE[K.REACTOR] = { inA: ITEM.CORE, inAN: 1, fluid: FLUID.WATER, fluidN: 0, out: ITEM.NONE, outN: 0, cycle: 0, slotCap: 255 };
+
+  // Heat constants, plan section 7.3. Temperatures are degrees Celsius, rates are per second:
+  //   t += rate*producing + impulse*accepted;  t -= (t - AMB) * (passive + coolK*min(flow, 3*flowNeed)/flowNeed)
+  // so a machine without cooling fluid settles at AMB + gain/passive (far above its limit).
+  const AMB = 20;
+  const HEAT = new Array(16).fill(null);
+  HEAT[K.FURNACE] = { rate: 0.9, impulse: 0, passive: 0.0006, coolK: 0.022, flowNeed: 15, fluid: FLUID.WATER, over: 90, restart: 75 };
+  HEAT[K.FORGE] = { rate: 1.2, impulse: 0, passive: 0.0006, coolK: 0.024, flowNeed: 15, fluid: FLUID.AETHER, over: 95, restart: 80 };
+  HEAT[K.REACTOR] = { rate: 0.0, impulse: 6.0, passive: 0.0008, coolK: 0.060, flowNeed: 30, fluid: FLUID.WATER, over: 85, restart: 70 };
+
+  // Belt speeds in m/s (per tick = speed / TPS).
+  const SPEED = new Float32Array(16);
+  SPEED[K.BELT] = 0.60; SPEED[K.BELT_EL] = 0.60; SPEED[K.SPLITTER] = 0.60; SPEED[K.MERGER] = 0.60;
+  SPEED[K.RAMP] = 0.48;              // uphill; downhill uses SPEED_DOWN
+  SPEED[K.CHUTE] = 1.20; SPEED[K.LIFT] = 0.45;
+  const SPEED_RAMP_DOWN = 0.66;
+  const BELT_UP = 0.48, BELT_DOWN = 0.66;
+
+  // Fluid model, plan section 7.2.
+  const PRESSURE = new Float32Array(4);
+  PRESSURE[FLUID.AETHER] = 800; PRESSURE[FLUID.WATER] = 1200;
+  const EDGE_CAP = 60;              // u/s per pipe edge
+  const EDGE_G = 1.0;
+  const SOLVER_ITERS = 8;
+  const BUFFER_CAP = 200;           // u a machine may hold
+  const PUMP_RATE = new Float32Array(4);
+  PUMP_RATE[FLUID.AETHER] = 40; PUMP_RATE[FLUID.WATER] = 60;
+
+  // cell index: c = x + 32 * (y + 32 * z)
+  const DX = [1, 0, -1, 0], DY = [0, 1, 0, -1];
+  const Z_STRIDE = L.GRID_X * L.GRID_Y;             // 1024 cells per height level
+  const XY_MASK = L.GRID_X - 1;                     // wrap guard when stepping in x
+
+  function cellOf(x, y, z) { return x + L.GRID_X * (y + L.GRID_Y * z); }
+  function xOf(c) { return c % L.GRID_X; }
+  function yOf(c) { return Math.floor(c / L.GRID_X) % L.GRID_Y; }
+  function zOf(c) { return Math.floor(c / (L.GRID_X * L.GRID_Y)); }
+
+  AF.DEFS = {
+    K: K, ITEM: ITEM, FLUID: FLUID, TAG: TAG, ST: ST, NAMES: NAMES,
+    IS_PATH: IS_PATH, IS_MACHINE: IS_MACHINE, IS_FLUID: IS_FLUID, IS_FLUID_SINK: IS_FLUID_SINK,
+    RECIPE: RECIPE, HEAT: HEAT, AMB: AMB, SPEED: SPEED, SPEED_RAMP_DOWN: SPEED_RAMP_DOWN,
+    PRESSURE: PRESSURE, EDGE_CAP: EDGE_CAP, EDGE_G: EDGE_G, SOLVER_ITERS: SOLVER_ITERS,
+    BUFFER_CAP: BUFFER_CAP, PUMP_RATE: PUMP_RATE, DX: DX, DY: DY, Z_STRIDE: Z_STRIDE,
+    XY_MASK: XY_MASK, cellOf: cellOf, xOf: xOf, yOf: yOf, zOf: zOf
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = AF.DEFS;
+})();
+
+/* ---- src/prng.js ---- */
+(function () {
+  'use strict';
+  // xorshift32. The state lives in the simulation (sim.rng) so a rewind restores it; this
+  // module is pure arithmetic, so it is deterministic across V8 builds.
+  const AF = globalThis.AF;
+
+  function next(state) {
+    let x = state | 0;
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    return x | 0;
+  }
+
+  // nextFloat writes the [0,1) sample into out[0] and returns the new state: two results
+  // without allocating a tuple (per-frame rule, plan section 14).
+  const out = new Float32Array(1);
+  function nextFloat(state) {
+    const s = next(state);
+    out[0] = ((s >>> 8) & 0xffffff) / 0x1000000;
+    return s;
+  }
+
+  AF.PRNG = { next: next, nextFloat: nextFloat, out: out };
+  if (typeof module !== 'undefined' && module.exports) module.exports = AF.PRNG;
+})();
+
+/* ---- src/grid.js ---- */
+(function () {
+  'use strict';
+  // Terrain (boot, generated once from the seed) plus the topology caches that are a pure
+  // function of cellKind. rebuildTopology() is therefore called after every build/remove and
+  // after loading a keyframe, never per frame.
+  const AF = globalThis.AF, L = AF.LAYOUT, D = AF.DEFS, P = AF.PRNG;
+  const K = D.K, GRID_X = L.GRID_X, GRID_Y = L.GRID_Y, GRID_Z = L.GRID_Z;
+  const ZX = GRID_X, ZS = D.Z_STRIDE;
+
+  // HOT-BEGIN: per-tick helpers, called 30x a second from sim.js (see tools/hotscan.js).
+  // ---- neighbour helpers (index space) -----------------------------------------
+  function nbDir(c, d) {
+    const x = c % GRID_X, y = (c / GRID_X) % GRID_Y;
+    const nx = x + D.DX[d], ny = y + D.DY[d];
+    if (nx < 0 || nx >= GRID_X || ny < 0 || ny >= GRID_Y) return -1;
+    return c + D.DX[d] + D.DY[d] * ZX;
+  }
+  function nbUp(c) { return (c / ZS) >= GRID_Z - 1 ? -1 : c + ZS; }
+  function nbDown(c) { return c < ZS ? -1 : c - ZS; }
+  // HOT-END
+
+  // ---- accept masks -------------------------------------------------------------
+  // Source classes used by linkH: CARRIER moves items along a lane, EMITTER hands items out of
+  // a machine, VERTICAL changes height. A belt-like target accepts CARRIER + EMITTER + VERTICAL.
+  const CARRIER = new Uint8Array(16);
+  const EMITTER = new Uint8Array(16);
+  const VERTICAL = new Uint8Array(16);
+  for (const k of [D.K.BELT, D.K.RAMP, D.K.BELT_EL, D.K.SPLITTER, D.K.MERGER]) CARRIER[k] = 1;
+  for (const k of [D.K.MINE, D.K.FURNACE, D.K.FORGE, D.K.REACTOR]) EMITTER[k] = 1;
+  for (const k of [D.K.CHUTE, D.K.LIFT]) VERTICAL[k] = 1;
+
+  // bit 0..3: an item may arrive from the neighbour in that direction;
+  // bit 4: from the cell above (a chute drops in), bit 5: from the cell below (a lift pushes in).
+  const SIDES = 1 | 2 | 4 | 8;
+  function acceptMask(kind, rot) {
+    switch (kind) {
+      case K.BELT: case K.BELT_EL: case K.RAMP:
+        return (1 << ((rot + 2) & 3)) | (1 << ((rot + 1) & 3)) | (1 << ((rot + 3) & 3)) | 48;
+      case K.SPLITTER: return SIDES | 48;
+      case K.MERGER:
+        return (1 << ((rot + 1) & 3)) | (1 << ((rot + 2) & 3)) | (1 << ((rot + 3) & 3)) | 48;
+      case K.CHUTE: case K.LIFT: return SIDES | 48;
+      case K.MINE: return 0;
+      case K.FURNACE: case K.FORGE: case K.REACTOR: case K.PORTAL: return SIDES | 48;
+      default: return 0;
+    }
+  }
+
+  // Horizontal link compatibility between two kinds at the same height. Anything that carries
+  // or emits items may feed a plain belt at its own height; an elevated belt only accepts an
+  // elevated or a vertical (chute / lift / mine) source, so layers cannot be crossed by accident.
+  function linkH(sKind, tKind) {
+    switch (tKind) {
+      case K.SPLITTER: case K.MERGER: case K.CHUTE: case K.LIFT:
+      case K.FURNACE: case K.FORGE: case K.REACTOR: case K.PORTAL: return true;
+      case K.BELT: case K.RAMP:
+        return CARRIER[sKind] === 1 || EMITTER[sKind] === 1;
+      case K.BELT_EL:
+        return sKind === K.BELT_EL || VERTICAL[sKind] === 1 || CARRIER[sKind] === 1 || EMITTER[sKind] === 1;
+      default: return false;
+    }
+  }
+
+  // ---- topology -----------------------------------------------------------------
+  function rebuildTopology(s) {
+    const kind = s.cellKind, inMask = s.cellInMask;
+    let nPath = 0, nFluid = 0, nMach = 0;
+    for (let c = 0; c < L.NC; c++) kind[c] = kind[c] & 255;
+    for (let c = 0; c < L.NC; c++) {
+      inMask[c] = 0; s.cellNext[c] = -1; s.cellNext2[c] = -1; s.fluidNet[c] = -1;
+    }
+    for (let c = 0; c < L.NC; c++) {
+      const k = kind[c] & 15;
+      if (k === 0) continue;
+      const rot = kind[c] >> 4;
+      inMask[c] = acceptMask(k, rot);
+      if (AF.GRID.isLaneKind(k)) s.listPath[nPath++] = c;
+      if (D.IS_MACHINE[k] || k === K.PUMP || k === K.LIFT) s.listMachine[nMach++] = c;
+      if (D.IS_FLUID[k]) s.listFluid[nFluid++] = c;
+    }
+    s.listCount[0] = nPath; s.listCount[1] = nFluid; s.listCount[2] = nMach;
+
+    // outputs, using the accept masks of the neighbours (two passes: masks first)
+    const o0 = s.cellNext, o1 = s.cellNext2;
+    for (let i = 0; i < nPath + nMach; i++) {
+      const c = i < nPath ? s.listPath[i] : s.listMachine[i - nPath];
+      const k = kind[c] & 15, rot = kind[c] >> 4;
+      switch (k) {
+        case K.BELT: case K.BELT_EL: case K.MERGER: case K.MINE:
+        case K.FURNACE: case K.FORGE: case K.REACTOR: {
+          const t = nbDir(c, rot);
+          o0[c] = (t >= 0 && acceptsFrom(s, t, (rot + 2) & 3, k)) ? t : -1;
+          break;
+        }
+        case K.RAMP: {
+          const flat = nbDir(c, rot);
+          let t = -1;
+          if (flat >= 0) {
+            const up = nbUp(flat);
+            if (up >= 0 && acceptsFrom(s, up, (rot + 2) & 3, k)) t = up;
+            else { const dn = nbDown(flat); if (dn >= 0 && acceptsFrom(s, dn, (rot + 2) & 3, k)) t = dn; }
+          }
+          o0[c] = t;
+          break;
+        }
+        case K.SPLITTER: {
+          // port A = front (rot), port B = left ((rot+1) & 3); the item arrives at a port from
+          // the direction that points back at this cell, so dirAt = opposite of the port dir.
+          const a = nbDir(c, rot), b = nbDir(c, (rot + 1) & 3);
+          o0[c] = (a >= 0 && acceptsFrom(s, a, (rot + 2) & 3, k)) ? a : -1;
+          o1[c] = (b >= 0 && acceptsFrom(s, b, (rot + 3) & 3, k)) ? b : -1;
+          break;
+        }
+        case K.CHUTE: { const t = nbDown(c); o0[c] = (t >= 0 && (inMask[t] & 16)) ? t : -1; break; }
+        case K.LIFT: { const t = nbUp(c); o0[c] = (t >= 0 && (inMask[t] & 32)) ? t : -1; break; }
+        default: o0[c] = -1; break;
+      }
+    }
+    fluidNetworks(s);
+  }
+
+  function acceptsFrom(s, t, dirAtT, srcKind) {
+    const tKind = s.cellKind[t] & 15;
+    if (tKind === 0) return false;
+    if (!(s.cellInMask[t] & (1 << dirAtT))) return false;
+    return linkH(srcKind, tKind);
+  }
+
+  // Fluid networks: BFS over 6-neighbour fluid cells, seeded in ascending cell order so the
+  // ids are deterministic. Cells are appended to listFluid grouped by network, which lets the
+  // per-tick solver walk one contiguous range per network.
+  function fluidNetworks(s) {
+    const src = s.listFluid, n = s.listCount[1], net = s.fluidNet, q = s.queue, out = s.netList;
+    for (let i = 0; i < n; i++) net[src[i]] = -1;
+    let nets = 0, write = 0;
+    for (let i = 0; i < n; i++) {
+      const seed = src[i];
+      if (net[seed] !== -1) continue;
+      if (nets >= 255) break;
+      let qh = 0, qt = 0;
+      const start = write;
+      net[seed] = nets; q[qt++] = seed;
+      while (qh < qt) {
+        const c = q[qh++];
+        out[write++] = c;
+        for (let d = 0; d < 4; d++) {
+          const t = nbDir(c, d);
+          if (t >= 0 && net[t] === -1 && D.IS_FLUID[s.cellKind[t] & 15]) { net[t] = nets; q[qt++] = t; }
+        }
+        const u = nbUp(c);
+        if (u >= 0 && net[u] === -1 && D.IS_FLUID[s.cellKind[u] & 15]) { net[u] = nets; q[qt++] = u; }
+        const w = nbDown(c);
+        if (w >= 0 && net[w] === -1 && D.IS_FLUID[s.cellKind[w] & 15]) { net[w] = nets; q[qt++] = w; }
+      }
+      // one pass over the network to work out its fluid and whether two sources disagree
+      let fl = 0, mixed = 0;
+      for (let j = start; j < write; j++) {
+        if ((s.cellKind[out[j]] & 15) !== K.PUMP) continue;
+        const pf = pumpFluid(s, out[j]);
+        if (pf !== 0) { if (fl === 0) fl = pf; else if (fl !== pf) mixed = 1; }
+      }
+      s.netStart[nets] = start; s.netSize[nets] = write - start;
+      s.netFluid[nets] = fl; s.netFlags[nets] = mixed;
+      nets++;
+    }
+    s.netCount[0] = nets;
+    s.listCount[3] = write;
+  }
+
+  // HOT-BEGIN pumpFluid is looked up for every source cell on every fluid solve.
+  // A pump takes its fluid from the ground it stands on: geyser = aether, spring = cloud water.
+  function pumpFluid(s, c) {
+    const col = c & (GRID_X * GRID_Y - 1), z = (c / ZS) | 0;
+    if (z !== s.terrainH[col]) return 0;
+    const tag = s.terrainTag[col];
+    return tag === D.TAG.GEYSER ? D.FLUID.AETHER : tag === D.TAG.SPRING ? D.FLUID.WATER : 0;
+  }
+  // HOT-END
+
+  // ---- build rules --------------------------------------------------------------
+  const R = { OK: 0, OCCUPIED: 1, OUT: 2, TOO_HIGH: 3, NO_SUPPORT: 4, NEEDS_VEIN: 5, NEEDS_SOURCE: 6, DUP_REACTOR: 7, NOT_BUILDABLE: 8 };
+
+  function surfaceZ(s, c) { return s.terrainH[c & (GRID_X * GRID_Y - 1)]; }
+
+  function canBuild(s, c, kind, rot) {
+    if (c < 0 || c >= L.NC) return R.OUT;
+    if (kind <= 0 || kind > 14) return R.NOT_BUILDABLE;
+    if ((s.cellKind[c] & 15) !== 0) return R.OCCUPIED;
+    const col = c & (GRID_X * GRID_Y - 1), z = (c / ZS) | 0;
+    const h = s.terrainH[col];
+    if (z >= GRID_Z) return R.OUT;
+    if (z < h) return R.OUT;                        // buried inside the island
+    if (kind === K.MINE) {
+      if (s.terrainTag[col] !== D.TAG.VEIN || z !== h) return R.NEEDS_VEIN;
+    } else if (kind === K.PUMP) {
+      const t = s.terrainTag[col];
+      if ((t !== D.TAG.GEYSER && t !== D.TAG.SPRING) || z !== h) return R.NEEDS_SOURCE;
+    } else if (z !== h) {
+      if (z - h > 3) return R.TOO_HIGH;
+      const below = nbDown(c);
+      let hang = false;
+      for (let d = 0; d < 4 && !hang; d++) {
+        const t = nbDir(c, d);
+        if (t >= 0 && (s.cellKind[t] & 15) !== 0) hang = true;
+      }
+      if (!((below >= 0 && (s.cellKind[below] & 15) !== 0) || hang)) return R.NO_SUPPORT;
+    }
+    return R.OK;
+  }
+
+  // ---- terrain ------------------------------------------------------------------
+  // Value noise from the permutation table, bilinear with smoothstep; 3 octaves.
+  function valueNoise(perm, x, y) {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const fx = x - xi, fy = y - yi;
+    const h = (a, b) => perm[(((a & 255) + perm[(b & 255) & 255]) & 255)];
+    const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+    const n00 = h(xi, yi) / 255, n10 = h(xi + 1, yi) / 255;
+    const n01 = h(xi, yi + 1) / 255, n11 = h(xi + 1, yi + 1) / 255;
+    const a = n00 + (n10 - n00) * sx, b = n01 + (n11 - n01) * sx;
+    return a + (b - a) * sy;
+  }
+
+  function genWorld(s, seed) {
+    const perm = s.noisePerm;
+    let st = (seed | 0) || 1;
+    for (let i = 0; i < 256; i++) perm[i] = i;
+    for (let i = 255; i > 0; i--) {
+      st = P.next(st);
+      const j = (st >>> 8) % (i + 1);
+      const t = perm[i]; perm[i] = perm[j]; perm[j] = t;
+    }
+    for (let i = 0; i < 256; i++) perm[256 + i] = perm[i];
+
+    const cx = (GRID_X - 1) / 2, cy = (GRID_Y - 1) / 2;
+    const rmax = Math.min(cx, cy);
+    for (let y = 0; y < GRID_Y; y++) {
+      for (let x = 0; x < GRID_X; x++) {
+        let n = valueNoise(perm, x * 0.09, y * 0.09) * 0.6
+              + valueNoise(perm, x * 0.21 + 11.5, y * 0.21 + 4.25) * 0.3
+              + valueNoise(perm, x * 0.47 + 31.75, y * 0.47 + 27.5) * 0.1;
+        const dx = (x - cx) / rmax, dy = (y - cy) / rmax;
+        const r = Math.sqrt(dx * dx + dy * dy);
+        const falloff = r >= 1 ? -9 : 1 - r * r;          // island rim drops away
+        const e = n + falloff * 0.85;
+        let h = Math.round(2 + e * 3.2);
+        if (h < 1) h = 1; if (h > 4) h = 4;
+        s.terrainH[y * GRID_X + x] = h;
+        s.terrainTag[y * GRID_X + x] = 0;
+      }
+    }
+    return s;
+  }
+
+  // Level/test helper: make a rectangular patch of the island surface flat at height z.
+  function flatten(s, x0, y0, w, h, z) {
+    for (let y = y0; y < y0 + h; y++) {
+      for (let x = x0; x < x0 + w; x++) s.terrainH[y * GRID_X + x] = z;
+    }
+  }
+
+  // Resource fields are stamped from the seed: N ore veins, plus one geyser and one spring
+  // per requested count, always on ground that is reachable (height >= 2).
+  function stampResources(s, seed, veins, geysers, springs) {
+    let st = (seed * 2654435761) | 0;
+    const put = (tag, want) => {
+      let placed = 0, guard = 0;
+      while (placed < want && guard++ < 4000) {
+        st = P.next(st); const x = (st >>> 8) % (GRID_X - 6) + 3;
+        st = P.next(st); const y = (st >>> 8) % (GRID_Y - 6) + 3;
+        if (s.terrainH[y * GRID_X + x] < 2) continue;
+        if (s.terrainTag[y * GRID_X + x] !== 0) continue;
+        s.terrainTag[y * GRID_X + x] = tag;
+        placed++;
+      }
+    };
+    // veins are 3x3 fields so a mine has room to be moved around
+    let placed = 0, guard = 0;
+    while (placed < veins && guard++ < 4000) {
+      st = P.next(st); const x = (st >>> 8) % (GRID_X - 8) + 4;
+      st = P.next(st); const y = (st >>> 8) % (GRID_Y - 8) + 4;
+      let ok = true;
+      for (let dy = 0; dy < 3 && ok; dy++) {
+        for (let dx = 0; dx < 3; dx++) {
+          const col = (y + dy) * GRID_X + x + dx;
+          if (s.terrainH[col] < 2 || s.terrainTag[col] !== 0) { ok = false; break; }
+        }
+      }
+      if (!ok) continue;
+      for (let dy = 0; dy < 3; dy++) for (let dx = 0; dx < 3; dx++) s.terrainTag[(y + dy) * GRID_X + x + dx] = D.TAG.VEIN;
+      placed++;
+    }
+    put(D.TAG.GEYSER, geysers);
+    put(D.TAG.SPRING, springs);
+    return st;
+  }
+
+  const isLaneKindCache = new Uint8Array(16);
+  function initLaneKinds() {
+    for (let k = 0; k < 16; k++) isLaneKindCache[k] = (D.IS_PATH[k] || D.IS_MACHINE[k] || k === K.PORTAL) ? 1 : 0;
+  }
+  initLaneKinds();
+  function isLaneKind(k) { return isLaneKindCache[k] === 1; }
+
+  AF.GRID = {
+    R: R, nbDir: nbDir, nbUp: nbUp, nbDown: nbDown, acceptMask: acceptMask, linkH: linkH,
+    rebuildTopology: rebuildTopology, acceptsFrom: acceptsFrom, pumpFluid: pumpFluid,
+    canBuild: canBuild, surfaceZ: surfaceZ, genWorld: genWorld, stampResources: stampResources,
+    flatten: flatten, isLaneKind: isLaneKind, valueNoise: valueNoise
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = AF.GRID;
+})();
+
+/* ---- src/sim.js ---- */
+(function () {
+  'use strict';
+  // The deterministic logic core: 30 TPS, Structure of Arrays, no allocation per tick.
+  //
+  // Tick order (fixed, and part of the determinism contract):
+  //   1 drainCommands   commands issued for this tick (build / remove)
+  //   2 advanceItems    belt lanes to the fix-point, deliveries, machine slots, portal
+  //   3 solveFluid      pressure (Jacobi) -> edge flow -> machine buffers
+  //   4 runMachines     recipe cycles, consumes slot/buffer, spawns output into lanes
+  //   5 updateHeat      temperature, overheat latch, statistics peaks
+  //   6 history         keyframe every KF_INTERVAL ticks
+  //
+  // Belt rule (plan section 6.2): every item wants dist + v; applying it is clamped by the
+  // item ahead (dist - spacing) and by the exit. Repeated passes reach the least fix-point,
+  // which for this monotone map is independent of the visit order, so the result cannot
+  // depend on processing order, and a cleared exit moves the whole queue in one tick.
+  const AF = globalThis.AF, L = AF.LAYOUT, D = AF.DEFS, G = AF.GRID;
+  const K = D.K, ITEM = D.ITEM, ST = D.ST, FLUID = D.FLUID;
+  const NC = L.NC, LANES = L.LANES, SP = L.ITEM_SPACING, TPS = L.TPS;
+  const ZS = D.Z_STRIDE, EPS = 1e-9;
+  const INV_DT = 1 / TPS;
+
+  const CMD = { BUILD: 1, REMOVE: 2, PASTE_MARK: 3 };
+  const FLAG = { OVERHEAT: 1, MIXED: 2, ACCEPTED: 4, PRODUCING: 8, LIFT_OPEN: 16 };
+  const PIPE_FULL = 100;
+
+  // ---------------------------------------------------------------- create ------
+  function create(seed) {
+    const s = L.alloc(L);
+    s.cellTemp.fill(D.AMB);            // the whole island starts at ambient, boot only
+    const sim = {
+      s: s, seed: seed | 0, tick: 0, rng: (seed | 0) || 1,
+      passesLast: 0, passesMax: 0, solverGapMax: 0, solverGapLast: 0,
+      kfHead: -1, kfCount: 0, cmdWrite: 0, cmdFirst: 0,
+      views: [], kfViews: [],
+      hash: 0, reactorCell: -1, portalCell: -1, rebuilds: 0, ticksDone: 0
+    };
+    G.genWorld(s, seed | 0);
+    G.stampResources(s, seed | 0, 6, 2, 2);
+    for (const a of L.arrays) {
+      if (a.group === 'state') sim.views.push(new Uint8Array(s[a.name].buffer, 0, a.bytes));
+    }
+    buildSlotViews(sim);
+    G.rebuildTopology(s);
+    sim.hash = stateHash(sim);
+    return sim;
+  }
+
+  // ------------------------------------------------------------ commands ------
+  function journalRoom(sim) { return sim.cmdWrite < L.CMD_JOURNAL; }
+
+  function pushCommand(sim, type, cell, arg) {
+    if (!journalRoom(sim)) return 0;
+    const i = sim.cmdWrite++;
+    sim.s.cmdType[i] = type; sim.s.cmdArg0[i] = cell; sim.s.cmdArg1[i] = arg;
+    sim.s.cmdTick[i] = sim.tick + 1;
+    return 1;
+  }
+
+  // Commands are applied by their journal tick, so live play and a replay apply exactly the
+  // same sequence. Returns the number of commands applied.
+  function drainCommands(sim) {
+    const s = sim.s;
+    let n = 0;
+    while (sim.cmdFirst < sim.cmdWrite && s.cmdTick[sim.cmdFirst] <= sim.tick) {
+      const i = sim.cmdFirst++;
+      if (applyCommand(sim, s.cmdType[i], s.cmdArg0[i], s.cmdArg1[i])) n++;
+    }
+    return n;
+  }
+
+  function applyCommand(sim, type, cell, arg) {
+    const s = sim.s;
+    if (cell < 0 || cell >= NC) return 0;
+    if (type === CMD.BUILD || type === CMD.PASTE_MARK) {
+      const kind = arg & 15, rot = (arg >> 4) & 3;
+      if (G.canBuild(s, cell, kind, rot) !== G.R.OK) return 0;
+      s.cellKind[cell] = kind | (rot << 4);
+      s.cellProg[cell] = 0; s.cellTemp[cell] = D.AMB; s.cellFluid[cell] = 0;
+      s.cellPress[cell] = 0; s.cellFlow[cell] = 0;
+      s.cellSlotKind[cell] = 0; s.cellSlotCount[cell] = 0; s.cellLaneCount[cell] = 0;
+      s.cellFlags[cell] = 0;
+      s.stats[ST.BUILT]++;
+      if (kind === K.REACTOR) sim.reactorCell = cell;
+      if (kind === K.PORTAL) sim.portalCell = cell;
+      G.rebuildTopology(s); sim.rebuilds++;
+      return 1;
+    }
+    if (type === CMD.REMOVE) {
+      if ((s.cellKind[cell] & 15) === 0) return 0;
+      let lost = s.cellLaneCount[cell] + s.cellSlotCount[cell];
+      s.stats[ST.DISCARDED] += lost;
+      s.stats[ST.REMOVED]++;
+      s.cellKind[cell] = 0; s.cellProg[cell] = 0; s.cellTemp[cell] = D.AMB;
+      s.cellFluid[cell] = 0; s.cellPress[cell] = 0; s.cellFlow[cell] = 0;
+      s.cellSlotKind[cell] = 0; s.cellSlotCount[cell] = 0; s.cellLaneCount[cell] = 0;
+      s.cellFlags[cell] = 0;
+      if (cell === sim.reactorCell) sim.reactorCell = -1;
+      if (cell === sim.portalCell) sim.portalCell = -1;
+      G.rebuildTopology(s); sim.rebuilds++;
+      return 1;
+    }
+    return 0;
+  }
+
+  function build(sim, cell, kind, rot) { return applyCommand(sim, CMD.BUILD, cell, (rot << 4) | kind); }
+  function remove(sim, cell) { return applyCommand(sim, CMD.REMOVE, cell, 0); }
+
+  // HOT-BEGIN: everything between these markers runs on the per-tick path and must not
+  // allocate (tools/hotscan.js checks it, tests/alloc.js measures the consequence).
+  // ------------------------------------------------------------- lane utils ----
+  function laneCount(s, c) { return s.cellLaneCount[c]; }
+
+  // Insert at the rear of a lane cell; the caller supplies the entry distance.
+  function pushRear(s, c, dist, kind) {
+    const m = s.cellLaneCount[c];
+    if (m >= LANES) return false;
+    const base = c * LANES;
+    if (m > 0 && s.itemDist[base + m - 1] - dist < SP - EPS) return false;
+    s.itemDist[base + m] = dist; s.itemKind[base + m] = kind;
+    s.wantDist[base + m] = dist;
+    s.cellLaneCount[c] = m + 1;
+    return true;
+  }
+
+  function shiftOut(s, c) {
+    const base = c * LANES;
+    const m = s.cellLaneCount[c];
+    for (let k = 0; k + 1 < m; k++) {
+      s.itemDist[base + k] = s.itemDist[base + k + 1];
+      s.itemKind[base + k] = s.itemKind[base + k + 1];
+      s.wantDist[base + k] = s.wantDist[base + k + 1];
+    }
+    if (m > 0) s.itemKind[base + m - 1] = 0;
+    s.cellLaneCount[c] = m - 1;
+  }
+
+  function speedT(s, c) {
+    const k = s.cellKind[c] & 15;
+    if (k === K.RAMP) {
+      const n = s.cellNext[c];
+      if (n >= 0) return (((n / ZS) | 0) > ((c / ZS) | 0)) ? D.SPEED[K.RAMP] : D.SPEED_RAMP_DOWN;
+      return D.SPEED[K.RAMP];
+    }
+    if (k === K.CHUTE) return D.SPEED[K.CHUTE];
+    if (k === K.LIFT) return D.SPEED[K.LIFT];
+    return D.SPEED[K.BELT];
+  }
+
+  function slotCapOf(s, c) {
+    const k = s.cellKind[c] & 15;
+    const r = D.RECIPE[k];
+    return r ? r.slotCap : 0;
+  }
+
+  // ------------------------------------------------------------- delivery ------
+  // Can the front item of `f` be taken by a merger right now? Only from the direction the
+  // merger's turn points at; empty feeders are skipped so one input is never starved.
+  function mergerTurn(s, m) { return (s.cellProg[m] | 0) % 3; }
+
+  function mergeDirAt(s, m, idx) { return ((s.cellKind[m] >> 4) + 1 + idx) & 3; }
+
+  function feedsInto(s, f, m) { return s.cellNext[f] === m || s.cellNext2[f] === m; }
+
+  function feederReady(s, f, m) {
+    if (f < 0 || s.cellLaneCount[f] === 0) return false;
+    if (!feedsInto(s, f, m)) return false;
+    return s.itemDist[f * LANES] >= 1 - EPS;
+  }
+
+  function feederOccupied(s, f) { return f >= 0 && s.cellLaneCount[f] > 0; }
+
+  function mergerSettle(s, m) {
+    let turn = mergerTurn(s, m);
+    if (feederOccupied(s, G.nbDir(m, mergeDirAt(s, m, turn)))) return turn;
+    for (let i = 1; i < 3; i++) {
+      const idx = (turn + i) % 3;
+      const f = G.nbDir(m, mergeDirAt(s, m, idx));
+      if (feedsInto(s, f, m) && feederOccupied(s, f)) { turn = idx; break; }
+    }
+    s.cellProg[m] = turn;
+    return turn;
+  }
+
+  // Put one item into a target cell (lane cell, machine slot or portal).
+  function putInto(s, t, dist, kind, srcCell) {
+    const tk = s.cellKind[t] & 15;
+    if (tk === 0) return false;
+    if (tk === K.PORTAL) {
+      if (kind === ITEM.ORE) s.stats[ST.DEL_ORE]++;
+      else if (kind === ITEM.PLATE) s.stats[ST.DEL_PLATE]++;
+      else if (kind === ITEM.CORE) s.stats[ST.DEL_CORE]++;
+      s.cellFlags[t] |= FLAG.ACCEPTED;
+      return true;
+    }
+    if (D.IS_MACHINE[tk]) {
+      const cap = slotCapOf(s, t);
+      if (cap <= 0) return false;
+      if (s.cellSlotCount[t] >= cap) return false;
+      const sk = s.cellSlotKind[t];
+      if (sk !== 0 && sk !== kind) return false;
+      if (sk === 0) s.cellSlotKind[t] = kind;
+      s.cellSlotCount[t]++;
+      if (tk === K.REACTOR && (s.cellFlags[t] & FLAG.OVERHEAT) !== 0) { s.cellSlotCount[t]--; if (s.cellSlotCount[t] === 0) s.cellSlotKind[t] = 0; return false; }
+      s.cellFlags[t] |= FLAG.ACCEPTED;
+      // the reactor burns the core the moment it lands: no cycle, only heat
+      if (tk === K.REACTOR) s.stats[ST.DEL_CORE]++;
+      return true;
+    }
+    if (tk === K.MERGER) {
+      const arrDir = arrivalDir(s, srcCell, t);
+      if (arrDir < 0) return false;
+      const turn = mergerSettle(s, t);
+      if (mergeDirAt(s, t, turn) !== arrDir) return false;
+      if (!pushRear(s, t, dist, kind)) return false;
+      // hand the turn to the next feeder that holds something, so equal inputs alternate
+      let next = (turn + 1) % 3;
+      for (let i = 1; i < 3; i++) {
+        const idx = (turn + i) % 3;
+        const f = G.nbDir(t, mergeDirAt(s, t, idx));
+        if (feedsInto(s, f, t) && feederOccupied(s, f)) { next = idx; break; }
+      }
+      s.cellProg[t] = next;
+      return true;
+    }
+    return pushRear(s, t, dist, kind);
+  }
+
+  // Direction of src as seen from dst (dst + dir = src), or -1 when not adjacent.
+  function arrivalDir(s, src, dst) {
+    if (src < 0 || dst < 0) return -1;
+    const dd = src - dst;
+    const zDiff = ((src / ZS) | 0) - ((dst / ZS) | 0);
+    if (zDiff !== 0) return -1;
+    for (let d = 0; d < 4; d++) if (G.nbDir(dst, d) === src) return d;
+    return -1;
+  }
+
+  // Try to hand the front item of c to its output. Splitter alternates between its two ports.
+  function deliver(s, c) {
+    const k = s.cellKind[c] & 15;
+    const base = c * LANES;
+    const rem = s.wantDist[base] - 1;
+    const kind = s.itemKind[base];
+    if (k === K.SPLITTER) {
+      let turn = (s.cellProg[c] | 0) & 1;
+      for (let i = 0; i < 2; i++) {
+        const idx = (turn + i) & 1;
+        const t = idx === 0 ? s.cellNext[c] : s.cellNext2[c];
+        if (t < 0) continue;
+        if (!liftGate(s, t)) continue;
+        if (putInto(s, t, rem, kind, c)) {
+          s.cellProg[c] = 1 - idx;      // next item goes to the other port
+          shiftOut(s, c);
+          return true;
+        }
+      }
+      return false;
+    }
+    const t = s.cellNext[c];
+    if (t < 0) return false;
+    if (!liftGate(s, t)) return false;
+    if (!putInto(s, t, rem, kind, c)) return false;
+    if ((s.cellKind[t] & 15) === K.LIFT) s.cellFlags[t] &= ~FLAG.LIFT_OPEN;
+    shiftOut(s, c);
+    return true;
+  }
+
+  // A lift hoists one item per LIFT_PERIOD ticks; runMachines opens the gate with a flag that
+  // the next tick's advanceItems consumes, so the cadence never depends on visit order.
+  const LIFT_PERIOD = 67;
+  function liftGate(s, t) {
+    if ((s.cellKind[t] & 15) !== K.LIFT) return true;
+    return (s.cellFlags[t] & FLAG.LIFT_OPEN) !== 0;
+  }
+
+  // --------------------------------------------------------- advance items -----
+  function advanceItems(sim) {
+    const s = sim.s, lp = s.listPath, n = s.listCount[0];
+    for (let i = 0; i < n; i++) {
+      const c = lp[i], base = c * LANES, m = s.cellLaneCount[c], v = speedT(s, c) * INV_DT;
+      for (let k = 0; k < m; k++) s.wantDist[base + k] = s.itemDist[base + k] + v;
+    }
+    let passes = 0;
+    for (let p = 0; p < L.MAX_PASSES; p++) {
+      let changed = false;
+      for (let i = 0; i < n; i++) {
+        const c = lp[i];
+        if (s.cellLaneCount[c] === 0) continue;
+        const base = c * LANES;
+        const w = s.wantDist[base];
+        if (w >= 1) {
+          if (deliver(s, c)) changed = true;
+          else if (s.itemDist[base] < 1) { s.itemDist[base] = 1; changed = true; }
+        } else if (s.itemDist[base] < w) { s.itemDist[base] = w; changed = true; }
+        const m = s.cellLaneCount[c];
+        for (let k = 1; k < m; k++) {
+          const j = base + k;
+          let cap = s.itemDist[base + k - 1] - SP;
+          if (cap < 0) cap = 0;
+          let w2 = s.wantDist[j];
+          if (w2 > cap) w2 = cap;
+          if (s.itemDist[j] < w2) { s.itemDist[j] = w2; changed = true; }
+        }
+      }
+      passes++;
+      if (!changed) break;
+    }
+    sim.passesLast = passes;
+    if (passes > sim.passesMax) sim.passesMax = passes;
+  }
+
+  // --------------------------------------------------------------- fluid -------
+  function isBoundary(s, c) {
+    const k = s.cellKind[c] & 15;
+    return k === K.PUMP || D.IS_FLUID_SINK[k] === 1;
+  }
+
+  function boundaryPressure(s, src, c) {
+    const k = s.cellKind[c] & 15;
+    if (k === K.PUMP) { const pf = G.pumpFluid(s, c); return pf ? D.PRESSURE[pf] : 0; }
+    // a sink draws at zero pressure; a full buffer stops drawing (no gradient)
+    if (s.cellFluid[c] >= D.BUFFER_CAP - EPS) {
+      let sum = 0, cnt = 0, net = s.fluidNet[c];
+      for (let d = 0; d < 4; d++) {
+        const t = G.nbDir(c, d);
+        if (t >= 0 && s.fluidNet[t] === net) { sum += src[t]; cnt++; }
+      }
+      const u = G.nbUp(c); if (u >= 0 && s.fluidNet[u] === net) { sum += src[u]; cnt++; }
+      const w = G.nbDown(c); if (w >= 0 && s.fluidNet[w] === net) { sum += src[w]; cnt++; }
+      return cnt > 0 ? sum / cnt : 0;
+    }
+    return 0;
+  }
+
+  // 8 Jacobi sweeps per network (read src, write dst), then edge flows and the machine
+  // buffers. Order is fixed: networks in id order, cells in listFluid order. The double
+  // buffer is swapped through locals and the newest values are copied back into cellPress
+  // (the state array), so the store never changes which array a name refers to.
+  function solveFluid(sim) {
+    const s = sim.s, list = s.netList, nNets = s.netCount[0];
+    for (let i = 0, n = s.listCount[3]; i < n; i++) s.cellFlow[list[i]] = 0;
+    let gap = 0;
+    for (let net = 0; net < nNets; net++) {
+      const start = s.netStart[net], size = s.netSize[net];
+      const fluid = s.netFluid[net];
+      const conflict = (s.netFlags[net] & 1) !== 0;      // two sources of different fluids
+      const mixed = conflict || fluid === 0;             // nothing to solve in either case
+      let src = s.pressPrev, dst = s.cellPress;
+      for (let i = 0; i < size; i++) {
+        const c = list[start + i];
+        s.cellFlags[c] &= ~FLAG.MIXED;
+        src[c] = mixed ? 0 : s.cellPress[c];
+      }
+      if (mixed) { markMixed(s, list, start, size); continue; }
+      for (let it = 0; it < D.SOLVER_ITERS; it++) {
+        for (let i = 0; i < size; i++) {
+          const c = list[start + i];
+          if (isBoundary(s, c)) { dst[c] = boundaryPressure(s, src, c); continue; }
+          let sum = 0, cnt = 0;
+          for (let d = 0; d < 4; d++) {
+            const t = G.nbDir(c, d);
+            if (t >= 0 && s.fluidNet[t] === net) { sum += src[t]; cnt++; }
+          }
+          const u = G.nbUp(c); if (u >= 0 && s.fluidNet[u] === net) { sum += src[u]; cnt++; }
+          const w = G.nbDown(c); if (w >= 0 && s.fluidNet[w] === net) { sum += src[w]; cnt++; }
+          dst[c] = cnt > 0 ? sum / cnt : 0;
+        }
+        if (it === D.SOLVER_ITERS - 1) {
+          // change between the last two sweeps: A20 asserts this is tiny
+          for (let i = 0; i < size; i++) {
+            const c = list[start + i];
+            const dl = Math.abs(dst[c] - src[c]);
+            if (dl > gap) gap = dl;
+          }
+        }
+        const t2 = src; src = dst; dst = t2;
+      }
+      if (src !== s.cellPress) {
+        for (let i = 0; i < size; i++) { const c = list[start + i]; s.cellPress[c] = src[c]; }
+      }
+      flowAndBuffers(sim, net, fluid);
+    }
+    sim.solverGapLast = gap;
+    if (gap > sim.solverGapMax) sim.solverGapMax = gap;
+  }
+
+  function markMixed(s, list, start, size) {
+    for (let i = 0; i < size; i++) s.cellFlags[list[start + i]] |= FLAG.MIXED;
+  }
+
+  function flowAndBuffers(sim, net, fluid) {
+    const s = sim.s, list = s.netList, start = s.netStart[net], size = s.netSize[net];
+    for (let i = 0; i < size; i++) {
+      const c = list[start + i];
+      const pc = s.cellPress[c];
+      let best = 0;
+      for (let d = 0; d < 4; d++) {
+        const t = G.nbDir(c, d);
+        if (t < 0 || s.fluidNet[t] !== net) continue;
+        const dl = pc - s.cellPress[t];
+        if (dl <= 0) continue;
+        let q = D.EDGE_G * dl; if (q > D.EDGE_CAP) q = D.EDGE_CAP;
+        if (q > best) best = q;
+        if (q > s.cellFlow[t]) s.cellFlow[t] = q;
+      }
+      const u = G.nbUp(c);
+      if (u >= 0 && s.fluidNet[u] === net) {
+        const dl = pc - s.cellPress[u];
+        if (dl > 0) { let q = D.EDGE_G * dl; if (q > D.EDGE_CAP) q = D.EDGE_CAP; if (q > best) best = q; if (q > s.cellFlow[u]) s.cellFlow[u] = q; }
+      }
+      const w = G.nbDown(c);
+      if (w >= 0 && s.fluidNet[w] === net) {
+        const dl = pc - s.cellPress[w];
+        if (dl > 0) { let q = D.EDGE_G * dl; if (q > D.EDGE_CAP) q = D.EDGE_CAP; if (q > best) best = q; if (q > s.cellFlow[w]) s.cellFlow[w] = q; }
+      }
+      if (best > s.cellFlow[c]) s.cellFlow[c] = best;
+    }
+    // buffers: pass-through machines snapshot the drawn rate, the forge accumulates
+    for (let i = 0; i < size; i++) {
+      const c = list[start + i];
+      const k = s.cellKind[c] & 15;
+      if (D.IS_FLUID_SINK[k] === 1) {
+        const drawn = s.cellFlow[c] * INV_DT;
+        if (k === K.FORGE) {
+          let f = s.cellFluid[c] + drawn;
+          if (f > D.BUFFER_CAP) f = D.BUFFER_CAP;
+          s.cellFluid[c] = f;
+        } else {
+          s.cellFluid[c] = Math.min(drawn * TPS, D.BUFFER_CAP);
+        }
+        if (fluid === FLUID.AETHER) s.stats[ST.AETHER_IN] += drawn;
+        else if (fluid === FLUID.WATER) s.stats[ST.WATER_IN] += drawn;
+      } else {
+        s.cellFluid[c] = s.cellFlow[c] > 0 ? PIPE_FULL : s.cellFluid[c] * 0.5;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------- machines ------
+  // A finished cycle queues its batch into the machine's own lane cell, one item per tick at the
+  // discharge point (dist 0). spawnOutput reports whether the slot was free, so the counter below
+  // only ever moves together with a real item.
+  function spawnOutput(s, c, item) {
+    return pushRear(s, c, 0, item);
+  }
+
+  function countMade(s, item) {
+    if (item === ITEM.ORE) s.stats[ST.MADE_ORE]++;
+    else if (item === ITEM.PLATE) s.stats[ST.MADE_PLATE]++;
+    else s.stats[ST.MADE_CORE]++;
+  }
+
+  function runMachines(sim) {
+    const s = sim.s, lm = s.listMachine, n = s.listCount[2];
+    for (let i = 0; i < n; i++) {
+      const c = lm[i];
+      const k = s.cellKind[c] & 15;
+      const hot = (s.cellFlags[c] & FLAG.OVERHEAT) !== 0;
+      if (k === K.LIFT) {
+        // the gate opens when the counter rolls and stays open until an item has gone up,
+        // so the cadence is exactly one item per LIFT_PERIOD ticks
+        let p = s.cellProg[c] + 1;
+        if (p >= LIFT_PERIOD) { p = 0; s.cellFlags[c] |= FLAG.LIFT_OPEN; }
+        s.cellProg[c] = p;
+        continue;
+      }
+      if (k === K.PUMP || k === K.PORTAL) continue;
+      const rec = D.RECIPE[k];
+      if (!rec) continue;
+      if (k === K.REACTOR) {
+        // the reactor burns whatever it is handed; heat is applied in updateHeat
+        continue;
+      }
+      // cellProg is an exact tick counter, never a float fraction: 0 = idle, 1..cycle = working,
+      // negative = the cycle finished and n = -prog items are still waiting to leave the machine.
+      // Counting only successful pushes means an item can neither be lost nor created here.
+      let prog = s.cellProg[c];
+      // an overheat resets the work in progress (the inputs stay in the slot) but keeps a batch
+      // that was produced and has not finished discharging, so no item disappears
+      if (hot) { s.cellProg[c] = prog < 0 ? prog : 0; continue; }
+      if (prog < 0) {
+        if (spawnOutput(s, c, rec.out)) { countMade(s, rec.out); prog++; }
+        s.cellFlags[c] |= FLAG.PRODUCING;
+        s.cellProg[c] = prog;
+        continue;
+      }
+      if (prog === 0) {
+        const readyItems = s.cellSlotCount[c] >= rec.inAN && s.cellSlotKind[c] === rec.inA;
+        const readyFluid = rec.fluidN === 0 || s.cellFluid[c] >= rec.fluidN;
+        if (!readyItems || !readyFluid) continue;
+        s.cellSlotCount[c] -= rec.inAN;
+        if (s.cellSlotCount[c] === 0) s.cellSlotKind[c] = 0;
+        if (rec.fluidN !== 0) s.cellFluid[c] -= rec.fluidN;
+        prog = 1;
+      } else {
+        prog++;
+      }
+      if (prog >= rec.cycle) {
+        // hold the finished cycle (prog stays at cycle) until the whole batch can queue up
+        if (s.cellLaneCount[c] + rec.outN > LANES) { prog = rec.cycle; }
+        else {
+          s.cellFlags[c] |= FLAG.PRODUCING;
+          let pending = rec.outN;
+          while (pending > 0 && spawnOutput(s, c, rec.out)) { countMade(s, rec.out); pending--; }
+          prog = pending === 0 ? 0 : -pending;
+        }
+      } else {
+        s.cellFlags[c] |= FLAG.PRODUCING;
+      }
+      s.cellProg[c] = prog;
+    }
+  }
+
+  // ------------------------------------------------------------------ heat -----
+  function updateHeat(sim) {
+    const s = sim.s, lm = s.listMachine, n = s.listCount[2];
+    for (let i = 0; i < n; i++) {
+      const c = lm[i];
+      const k = s.cellKind[c] & 15;
+      const h = D.HEAT[k];
+      if (!h) { s.cellFlags[c] &= ~(FLAG.PRODUCING | FLAG.ACCEPTED); continue; }
+      let t = s.cellTemp[c];
+      const producing = (s.cellFlags[c] & FLAG.PRODUCING) !== 0;
+      const accepted = (s.cellFlags[c] & FLAG.ACCEPTED) !== 0;
+      const net = s.fluidNet[c];
+      const rightFluid = net >= 0 && s.netFluid[net] === h.fluid;
+      const flow = rightFluid ? s.cellFlow[c] : 0;
+      let coolFlow = flow > 3 * h.flowNeed ? 3 * h.flowNeed : flow;
+      const rate = h.passive + h.coolK * (coolFlow / h.flowNeed);
+      // rate is degrees/s while producing, impulse is a one-off jump when an item is taken in
+      let gain = producing ? h.rate : 0;
+      let cool = (t - D.AMB) * rate;
+      if (cool < 0) cool = 0;
+      t = t + (gain - cool) * INV_DT + (accepted ? h.impulse : 0);
+      if (t < D.AMB) t = D.AMB;
+      s.cellTemp[c] = t;
+      const fl = s.cellFlags[c];
+      if (!(fl & FLAG.OVERHEAT) && t > h.over) { s.cellFlags[c] = fl | FLAG.OVERHEAT; s.stats[ST.OVERHEAT]++; }
+      else if ((fl & FLAG.OVERHEAT) && t < h.restart) s.cellFlags[c] = fl & ~FLAG.OVERHEAT;
+      if (k === K.REACTOR && t > s.stats[ST.PEAK_REACTOR]) s.stats[ST.PEAK_REACTOR] = t;
+      else if (k === K.FORGE && t > s.stats[ST.PEAK_FORGE]) s.stats[ST.PEAK_FORGE] = t;
+      else if (k === K.FURNACE && t > s.stats[ST.PEAK_FURNACE]) s.stats[ST.PEAK_FURNACE] = t;
+      s.cellFlags[c] &= ~(FLAG.PRODUCING | FLAG.ACCEPTED);
+    }
+  }
+
+  // ------------------------------------------------------------------ step -----
+  function stepRaw(sim) {
+    sim.tick++;
+    drainCommands(sim);
+    advanceItems(sim);
+    solveFluid(sim);
+    runMachines(sim);
+    updateHeat(sim);
+    sim.ticksDone++;
+  }
+
+  // step() is the per-tick entry point of the game loop and stays cheap: stateHash walks every
+  // state byte (3.4 MB), so it is computed on demand (determinism checks, the HUD, rewinds)
+  // rather than 30 times a second.
+  function step(sim) {
+    stepRaw(sim);
+    if (sim.tick % L.KF_INTERVAL === 0) saveKeyframe(sim);
+  }
+
+  // HOT-END
+
+  // -------------------------------------------------------------- keyframes ----
+  function saveKeyframe(sim) {
+    sim.kfHead = (sim.kfHead + 1) % L.KF_DEPTH;
+    if (sim.kfCount < L.KF_DEPTH) sim.kfCount++;
+    const row = sim.kfViews[sim.kfHead];
+    for (let i = 0; i < sim.views.length; i++) row[i].set(sim.views[i]);
+    row.meta[0] = sim.tick; row.meta[1] = sim.rng;      // rng keeps its 32 bits, read back with |0
+    row.meta[2] = sim.cmdFirst; row.meta[3] = sim.cmdWrite;
+  }
+
+  // Byte views of every keyframe slot, built once at boot: save and load are then plain
+  // TypedArray copies, even while rewinding at 8x (a load per frame).
+  function buildSlotViews(sim) {
+    const store = sim.s.histStore, all = [];
+    for (let slot = 0; slot < L.KF_DEPTH; slot++) {
+      const row = [];
+      let o = slot * L.KF_BYTES;
+      for (let i = 0; i < sim.views.length; i++) {
+        row.push(new Uint8Array(store.buffer, store.byteOffset + o, sim.views[i].length));
+        o += sim.views[i].length;
+      }
+      row.meta = new Uint32Array(store.buffer, store.byteOffset + o, 4);
+      all.push(row);
+    }
+    sim.kfViews = all;
+  }
+
+  function loadKeyframe(sim, slot) {
+    const row = sim.kfViews[slot];
+    for (let i = 0; i < sim.views.length; i++) sim.views[i].set(row[i]);
+    sim.tick = row.meta[0]; sim.rng = row.meta[1] | 0; sim.cmdFirst = row.meta[2];
+    G.rebuildTopology(sim.s); sim.rebuilds++;
+    sim.hash = stateHash(sim);
+    return sim;
+  }
+
+  // newest slot whose tick <= target, or -1
+  function findKeyframe(sim, target) {
+    let best = -1, bestTick = -1;
+    for (let i = 0; i < sim.kfCount; i++) {
+      const slot = (sim.kfHead - i + L.KF_DEPTH) % L.KF_DEPTH;
+      const t = sim.kfViews[slot].meta[0];
+      if (t <= target && t > bestTick) { best = slot; bestTick = t; }
+    }
+    return best;
+  }
+
+  // Replay forward from the newest keyframe at or before target. Used by the rewind (M4) and
+  // by the determinism tests; the caller must not mutate the journal while replaying.
+  function replayTo(sim, target) {
+    const slot = findKeyframe(sim, target);
+    if (slot < 0) return -1;
+    const startTick = sim.kfViews[slot].meta[0];
+    loadKeyframe(sim, slot);
+    sim.kfHead = slot;
+    sim.kfCount = Math.min(sim.kfCount, L.KF_DEPTH);
+    sim.cmdWrite = sim.cmdFirst;
+    while (sim.tick < target) stepRaw(sim);
+    sim.hash = stateHash(sim);
+    return sim.tick - startTick;
+  }
+
+  // --------------------------------------------------------------- hashing -----
+  // FNV-1a over every state byte, then the tick and the rng: the whole game state.
+  function stateHash(sim) {
+    const s = sim.s;
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < sim.views.length; i++) {
+      const v = sim.views[i];
+      for (let j = 0; j < v.length; j++) {
+        h ^= v[j];
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+    }
+    let t = sim.tick;
+    for (let j = 0; j < 8; j++) { h = (h ^ (t & 255)) >>> 0; h = Math.imul(h, 16777619) >>> 0; t = Math.floor(t / 256); }
+    h = (h ^ (sim.rng & 255)) >>> 0; h = Math.imul(h, 16777619) >>> 0;
+    return h >>> 0;
+  }
+
+  // ------------------------------------------------------------- inspection ----
+  // Total items alive: lane items plus machine slots (item conservation checks read this).
+  function countItems(sim) {
+    const s = sim.s;
+    let n = 0;
+    for (let c = 0; c < NC; c++) n += s.cellLaneCount[c] + s.cellSlotCount[c];
+    return n;
+  }
+
+  function frontDist(sim, c) {
+    const s = sim.s;
+    return s.cellLaneCount[c] > 0 ? s.itemDist[c * LANES] : -1;
+  }
+
+  AF.SIM = {
+    CMD: CMD, FLAG: FLAG, LIFT_PERIOD: LIFT_PERIOD, PIPE_FULL: PIPE_FULL,
+    create: create, step: step, stepRaw: stepRaw, build: build, remove: remove,
+    pushCommand: pushCommand, drainCommands: drainCommands, applyCommand: applyCommand,
+    advanceItems: advanceItems, solveFluid: solveFluid, runMachines: runMachines,
+    updateHeat: updateHeat, stateHash: stateHash, countItems: countItems,
+    saveKeyframe: saveKeyframe, loadKeyframe: loadKeyframe, replayTo: replayTo,
+    findKeyframe: findKeyframe, pushRear: pushRear, speedT: speedT, frontDist: frontDist,
+    buildSlotViews: buildSlotViews, mergerTurn: mergerTurn
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = AF.SIM;
 })();
 
 /* ---- src/main.js ---- */

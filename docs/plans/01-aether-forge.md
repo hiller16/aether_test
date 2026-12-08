@@ -78,8 +78,11 @@ aether/
 
 - 每台機器只有一個物品槽（`cellSlotKind`/`cellSlotCount`，上限 255）：熔爐 6、鍛造機 8、
   反應爐不收槽（收進去就計數）。槽滿 → 不接受新物品 → 上游自然堵塞。
-- 建築的輸出端口是「下一格」，不是緩衝區：輸出格塞滿時建築停轉（`activity = 0`），
-  這也讓熱模擬隨之下降（§7.3）。
+- 反應爐另外在過熱滯迴期間**拒絕收 core**（物品留在前面那格排隊），所以過熱會自己
+  把產能壓下來，不需要額外的規則（A22）。
+- 建築的輸出端口是「下一格」，不是緩衝區：一批 `outN` 件成品從排出點（`dist = 0`）
+  **每 tick 擠一件**進自己的格子，擠不完的記在 `cellProg` 的負值裡（見 §6.2），
+  下一個 tick 繼續擠。出口塞滿時建築停轉（`activity = 0`），熱模擬隨之下降（§7.3）。
 
 ## 3. 名詞與索引
 
@@ -113,6 +116,7 @@ aether/
 | array | type | length | bytes | group |
 |---|---|---|---|---|
 | cellKind | Uint8Array | 8192 | 8192 | state |
+| cellFlags | Uint8Array | 8192 | 8192 | state |
 | cellProg | Float32Array | 8192 | 32768 | state |
 | cellTemp | Float32Array | 8192 | 32768 | state |
 | cellFluid | Float32Array | 8192 | 32768 | state |
@@ -123,24 +127,34 @@ aether/
 | cellLaneCount | Uint8Array | 8192 | 8192 | state |
 | itemDist | Float32Array | 32768 | 131072 | state |
 | itemKind | Uint8Array | 32768 | 32768 | state |
-| _subtotal_ | | | 368640 | state |
+| stats | Float32Array | 16 | 64 | state |
+| _subtotal_ | | | 376896 | state |
 | cellNext | Int16Array | 8192 | 16384 | derived |
 | cellNext2 | Int16Array | 8192 | 16384 | derived |
 | cellInMask | Uint8Array | 8192 | 8192 | derived |
 | fluidNet | Int16Array | 8192 | 16384 | derived |
 | pressPrev | Float32Array | 8192 | 32768 | derived |
+| wantDist | Float32Array | 32768 | 131072 | derived |
 | queue | Uint16Array | 8192 | 16384 | derived |
-| dirty | Uint16Array | 8192 | 16384 | derived |
-| passMark | Uint8Array | 8192 | 8192 | derived |
-| _subtotal_ | | | 131072 | derived |
-| histStore | RawBytes | 11796992 | 11796992 | history |
+| netList | Uint16Array | 8192 | 16384 | derived |
+| listPath | Uint16Array | 8192 | 16384 | derived |
+| listFluid | Uint16Array | 8192 | 16384 | derived |
+| listMachine | Uint16Array | 8192 | 16384 | derived |
+| listCount | Uint16Array | 4 | 8 | derived |
+| netStart | Uint16Array | 256 | 512 | derived |
+| netSize | Uint16Array | 256 | 512 | derived |
+| netFluid | Uint8Array | 256 | 256 | derived |
+| netFlags | Uint8Array | 256 | 256 | derived |
+| netCount | Uint16Array | 1 | 2 | derived |
+| _subtotal_ | | | 304650 | derived |
+| histStore | RawBytes | 12061184 | 12061184 | history |
 | cmdType | Uint8Array | 4096 | 4096 | history |
 | cmdArg0 | Int32Array | 4096 | 16384 | history |
 | cmdArg1 | Int32Array | 4096 | 16384 | history |
 | cmdTick | Uint16Array | 4096 | 8192 | history |
 | tickCmdStart | Int32Array | 1024 | 4096 | history |
 | tickCmdEnd | Int32Array | 1024 | 4096 | history |
-| _subtotal_ | | | 11850240 | history |
+| _subtotal_ | | | 12114432 | history |
 | bpKind | Uint8Array | 1024 | 1024 | logic |
 | bpDx | Int16Array | 1024 | 2048 | logic |
 | bpDy | Int16Array | 1024 | 2048 | logic |
@@ -159,16 +173,20 @@ aether/
 | simUpload | Float32Array | 24576 | 98304 | boot |
 | perfRing | Float32Array | 2048 | 8192 | boot |
 | _subtotal_ | | | 109056 | boot |
-| TOTAL | | | 12997632 | all |
+| TOTAL | | | 13443658 | all |
 
-- **加總 12,997,632 B = 12,693.0 KiB = 12.40 MiB**，開機一次配完，每幀/每 tick 不再配置。
-- 倒帶歷史是最大項（11.85 MB，91.2%）：`histStore` 是 `KF_DEPTH(32) × KF_BYTES(368,656)` 的單一
+- **加總 13,443,658 B = 13,128.6 KiB = 12.82 MiB**，開機一次配完，每幀/每 tick 不再配置。
+- 倒帶歷史是最大項（12,114,432 B，90.1%）：`histStore` 是 `KF_DEPTH(32) × KF_BYTES(376,912)` 的單一
   位元組區段，每 30 tick（1 遊戲秒）存一個完整關鍵影格，保留 960 tick ≥ 900 tick 的需求。
-  每個關鍵影格 = 11 個 state 陣列的完整複刻（368,640 B）+ 16 B 元資料（tick、rng、命令佇列游標）。
+  每個關鍵影格 = 13 個 state 陣列的完整複刻（376,896 B，用開機建好的 `Uint8Array` view 直接 `set`）
+  + 16 B 元資料（`Uint32Array(4)`：tick、rng 的 32 位元、命令日誌起點、命令日誌終點）。
   影格之間的「命令流」記在命令日誌（`cmdType/cmdArg0/cmdArg1/cmdTick/tickCmdStart/tickCmdEnd`），
-  倒帶時「載入關鍵影格 → 重播命令 → 重跑 tick 到目標」，因此倒帶後的狀態與原本逐位元相同（W4）。
-- `derived` 群不進歷史：`cellNext/cellNext2/cellInMask/fluidNet` 是 `cellKind` 的純函數，
-  倒帶或載入後一次重建（16,384 個 store，<1 ms）；`queue/dirty/passMark` 是 scratch。
+  倒帶時「載入關鍵影格 → 重播命令 → 重跑 tick 到目標」，因此倒帶後的狀態與原本逐位元相同（W04）。
+- `derived` 群不進歷史：`cellNext/cellNext2/cellInMask/fluidNet/netStart/netSize/netFluid/netFlags`
+  是 `cellKind` 的純函數，建造、拆除與載入影格後由 `rebuildTopology()` 一次重建（8192 格掃描）；
+  `queue`（BFS）與 `netList/listPath/listFluid/listMachine`（角色清單）是 scratch。
+- **走訪用清單**是 tick 成本的關鍵：一個 tick 只走 `listPath`（壓力場景 720 格）、
+  `netList`（流體格）與 `listMachine`（機器），不再掃 8192 格 × 8 次。
 - `render` 群是 GPU 實例資料的 CPU 端鏡像（32 B/實例，符合 WebGPU 256 B 對齊的 copy 條件）。
 - 每 tick 上傳給 GPU 的邊界條件是 `simUpload` 一條：8192 格 × (流體量、熱、流量) = 98,304 B/tick
   ≈ 2.9 MB/s，30 TPS 一次 `writeBuffer`。
@@ -203,6 +221,16 @@ MSAA 4× + 三張 1920×1200 的 rgba16float 是最大的一筆頻寬（約 129 
 
 ### 6.2 唯一的推進規則：推進到不動點
 
+`cellProg`（Float32，每格一個）按格的種類重用作整數計數器，M1 實作的語意：
+
+| 種類 | `cellProg[c]` | 說明 |
+|---|---|---|
+| belt / ramp / belt_el / chute | 不用（0） | 只靠 `itemDist` |
+| splitter | 0/1 round-robin 名次 | 整批排得下才翻轉（§6.3） |
+| merger | 0/1/2 名次 | 指向本 tick 可取入的方向（§6.4） |
+| lift | 0..66 計時 | 到 67 翻 `LIFT_OPEN`，直到真的提上一件（§6.5） |
+| mine / furnace / forge | `0` 空閒、`1..cycle` 加工中、`−n` 成品還剩 n 件沒擠出去 | 見 §2.3 的逐 tick 排出 |
+
 一個 tick 內的物品推進是**對一個單調映射迭代到不動點**，不分格種、不分場合：
 
 1. `dirty` 清單初始化為「本 tick 有建築變化、或有機器輸出/抽取的格」，依 cell index 由小到大。
@@ -227,17 +255,24 @@ MSAA 4× + 三張 1920×1200 的 rgba16float 是最大的一筆頻寬（約 129 
 
 ### 6.3 分流器（1 in → 2 out）
 
-- 兩個輸出端口由 `rot` 決定（前進方向 = 主出口，順時針側 = 副出口）。
+- 兩個輸出端口 = `rot` 與 `(rot + 1) & 3` 兩個方向（各自必須連到可接收的鄰格）；
+  分流器的物品存在自己的格子裡（它是路徑格），不是另外一個緩衝區。
 - `cellProg[c]` 對分流器存 round-robin 名次（0/1 整數，Float32 存小整數無誤差）：
-  要輸出時依名次輪流嘗試，第一個「有空位」的端口勝出；兩個都堵則停在原地。
-- 只有一邊能用時，全部物品走那邊且不丟失（A06/A07）；兩邊都堵時物品停在分流器內，
+  出口空出**整個名次**時，先把整批（`outN`，預設 2）排進自己格子（每 tick 擠一件，
+  從 `dist = 0` 開始），此時名次已經翻轉 → 「先給 A 兩件、再給 B 兩件」嚴格交替（A06）。
+- 名次的翻轉條件是「整批都排得下」（`cellLaneCount + outN ≤ 4`）；只排得下一半時不翻轉，
+  避免半批卡住。名次翻轉之後，就算其中一個端口事後被堵死，那批也不會回頭改道（確定性）。
+- 只有一邊能用時，兩件都走那邊且不丟失（A07）；兩邊都堵時物品留在分流器格子裡，
   讓上游連鎖堵塞（A08）。
 
-### 6.4 合流器（2 in → 1 out）
+### 6.4 合流器（2~3 in → 1 out）
 
-- `cellProg[c]` 對合流器存上一次成功取入的輸入端（0/1）。本 tick 先試偏好端，
-  該端無物品或出口塞不下時改試另一端 → **單邊輸入不會被交替規則擋下**（A10，無飢餓）。
-- 同 tick 兩端都有物品時，只送一件（出口容量限制）；下一 tick 偏好端翻轉 → 長期均分（A09）。
+- 合流器的三個可取入方向 = `(rot+1)&3`、`(rot+2)&3`、`(rot+3)&3`（`rot` 是輸出方向），
+  `cellProg[m]`（整數 0/1/2）就是「這 tick 輪到哪個方向」。
+- 每 tick 最多從**名次指向的那個方向**取一件（出口容量限制）；取入成功後把名次交給
+  「下一個真的有東西的進料格」，都空就只 +1 → 兩端同速時嚴格交替（A09），
+  **單邊輸入不會被交替規則擋下**（A10，無飢餓）。
+- 名次的挑選也走同一條「先跳過空的」規則（`mergerSettle`），所以任何時刻只要有進料就有人被取。
 
 ### 6.5 斜坡、高架、垂直
 
@@ -279,11 +314,14 @@ MSAA 4× + 三張 1920×1200 的 rgba16float 是最大的一筆頻寬（約 129 
   壓力固定為 0 且只在槽未滿（`BUFFER_CAP = 200 u`）時抽；其餘 pipe 格是自由節點。
 - **求解**：每個 tick 對每個網路做 **8 次 Jacobi 松弛**（雙緩衝：讀 `pressPrev` 寫 `cellPress`，
   結束後 `set()` 換回，不新增陣列），走訪順序固定為 `fluidNet` 的 BFS 順序（存在 `queue`）：
-  `p_new[c] = (Σ p_nb + inject_c) / nb`，`nb` = 自由節點邻居數。
+  `p_new[c] = (Σ p_nb + inject_c) / nb`，`nb` = 自由節點鄰居數。
 - **流量**：8 次之後逐邊算 `q = min(CAP, G·(p[a] − p[b]))`，`CAP = 60 u/s`、`G = 1.0`，
   每格 `cellFlow[c]` = 該格各邊 `|q|` 的最大值（遊戲數值：冷卻、HUD、GPU 邊界條件都讀它）。
-- 因為來源/匯是固定壓力，串聯鏈的解析解就是 `q = P_SRC / N`（§12.1 的表），
-  8 次松弛在 N ≤ 40 的鏈上殘差 < 1e-3（A20 門檻：相鄰兩次迭代的最大差 < 0.01）。
+- 因為來源/匯是固定壓力，串聯鏈的解析解就是 `q = min(CAP, P_SRC / (N + 1))`，`N` = pipe 格數
+  （N 格管連到匯共 `N + 1` 條邊，每邊單位阻力；§12.1 的表）。實測 8/20/28 格管 =
+  60.00 / 57.14 / 41.38 u/s，與解析值差 0（A21）；`CAP = 60` 把短鏈削平。
+- 8 次松弛後「本輪所有自由節點的最大改變量」（`sim.solverGapLast`）在 N ≤ 28 的鏈上實測為 0
+  （雙緩衝讓這個值不依賴走訪順序）；A20 門檻取 < 0.01。
 - **機器侧**：管線把流體倒進機器的 `cellFluid` 槽，配方湊滿一批才扣（30 aether/core）。
   供給不足 → 槽漲不滿 → 加工暫停（不會抽成負值、也不會丟棄流體）；
   多出來的通過量直接當冷卻劑用掉（§12.1 的 forge ≥ 15 u/s 門檻）。
@@ -292,23 +330,28 @@ MSAA 4× + 三張 1920×1200 的 rgba16float 是最大的一筆頻寬（約 129 
 ### 7.3 熱模型（每台機器一個溫度）
 
 ```
-dT/tick = heat_rate·activity + impulse·事件 − (cool_passive + cool_fluid·min(flow, FLOW_CAP))·(T − AMB) / 100
-AMB = 20 °C
+T += (producing ? heat_rate : 0)/TPS
+   − (T − AMB)·(cool_passive + cool_K · min(flow, 3·FLOW_NEED)/FLOW_NEED)/TPS
+   + (accepted ? impulse : 0)                              // 一次性跳變，不除以 TPS
+AMB = 20 °C，且 T 永遠不低於 AMB
 ```
 
-| 機器 | heat_rate (°C/tick) | cool_passive | cool_fluid | 流體 | overheat | 重啟 |
-|---|---|---|---|---|---|---|
-| furnace 熔爐 | 0.055 | 0.0006 | 0.0020 | 雲水（選用） | 90 | 75 |
-| forge 鍛造機 | 0.075 | 0.0006 | 0.0045 | 自身乙太進料 | 95 | 80 |
-| reactor 反應爐 | +6.0 °C/每件 core | 0.0008 | 0.0030 | 雲水（必需） | 85 | 70 |
+| 機器 | heat_rate (°C/s) | impulse (°C/件) | cool_passive (1/s) | cool_K (1/s) | FLOW_NEED (u/s) | 流體 | overheat | 重啟 |
+|---|---|---|---|---|---|---|---|---|
+| furnace 熔爐 | 0.9 | 0 | 0.0006 | 0.022 | 15 | 雲水（選用） | 90 | 75 |
+| forge 鍛造機 | 1.2 | 0 | 0.0006 | 0.024 | 15 | 自身乙太進料 | 95 | 80 |
+| reactor 反應爐 | 0.0 | +6.0/每件 core | 0.0008 | 0.060 | 30 | 雲水（必需） | 85 | 70 |
 
-- `activity`：機器正在加工才是 1；槽空或輸出塞住 → 0（同時也不升溫）。
-- 過熱 → 機器停機（`activity = 0`）直到降到重啟門檻（滯迴）。熔爐/鍛造機因此必須偶爾休息，
-  反應爐過熱則**拒絕收 core**，整條線逆流堵塞（A19、A22、K07）。
-- 熔爐不接水：平衡溫度 `20 + 0.055/0.0006 = 111.7 °C`，從 20 °C 升到 90 °C 約需 2,384 tick ≈ 79 s
-  → 一定會在關卡時限內過熱一次（A19 的依據）；接 40 u/s 雲水後平衡 ≈ 65 °C，可穩定運轉。
-- 反應爐在 30 core/min（每件 +6 °C）下：無水平衡 145 °C（過熱）、30 u/s 水平衡 79 °C（擦線）、
-  60 u/s 水平衡 58 °C（安全）→ 關卡 3 的冷卻取捨（K07）。
+- `producing`：機器這一 tick 真的在加工才算（槽空、等流體、輸出塞滿 → 0，同時也不升溫）；
+  `accepted`：這一 tick 收進一件物品（只有反應爐用 `impulse`，因為它的熱是「燒 core」來的）。
+- 過熱 → 停機直到降到重啟門檻（15~25 °C 滯迴）。熔爐/鍛造機停轉，反應爐**拒絕收 core**，
+  物品停在前面那格造成逆流堵塞（A19、A22、K07）。
+- 熔爐不接水：升溫只發生在加工的 60 tick 內（採礦機 27 tick/件 → 一輪 81 tick，等料時會散熱），
+  20 → 90 °C 實測 2,833 tick ≈ 94 s，一定在關卡 120 s 時限內過熱（A19）；
+  接 57 u/s 雲水後冷卻係數 ≈ 0.0668/s，平衡 ≈ 33 °C，實測 5 分鐘峰值 32.3 °C 可穩定運轉。
+- 反應爐在 30 core/min（每件 +6 °C → 3 °C/s）下：60 u/s 水的冷卻係數 0.1208/s → 平衡 ≈ 45 °C
+  （實測峰值 47.9 °C，全程不觸頂）；無水時冷卻只有 0.0008/s，必然觸頂，之後靠滯迴自己節流，
+  實測 60 件只燒掉 11 件 → 關卡 3「要產能就要拉水」的取捨（K07）。
 
 ### 7.4 GPU 場模擬（純視覺，不讀回）
 
@@ -384,7 +427,7 @@ AMB = 20 °C
 - **命令（Command pattern）**：一筆命令就是三個整數 `(type, cell, arg)`，
   `type ∈ {BUILD, REMOVE, PASTE_MARK}`。所有對世界的修改一律經 `applyCommand()`，
   輸入事件處理只**產生**命令、不直接改狀態 → 建造、拆除、藍圖貼上、倒帶重播走同一條路。
-- **關鍵影格與重播**（容量見 §5）：`loadKeyframe(k)` = 11 個 state 陣列的 `set()` 複刻 + 元資料
+- **關鍵影格與重播**（容量見 §5）：`loadKeyframe(k)` = 12 個 state 陣列的 `set()` 複刻 + 元資料
   + `rebuildTopology()`；重播 = 依 `tickCmdStart/End` 逐 tick 套用命令再 `step()`。
 - **倒帶（按住 Z）**：`target = max(oldestTick, tick − 8 × dt × TPS)`，每幀「載入影格 + 重播到 target」，
   單幀重播上限 32 tick（超過就自適應降到 4×，見 §16 風險 6）。放開 Z 後從該點往前，
@@ -450,7 +493,7 @@ AMB = 20 °C
 | reactor | 1 core | 計數 +1、+6.0 °C | 即收 | 受溫度與供水限制 | 過熱 85 °C 拒收 |
 | pump（乙太） | 乙太噴口 | 40 u/s、`P_SRC = 800` | — | — | 需 `terrainTag == 2` |
 | pump（雲水） | 雲泉 | 60 u/s、`P_SRC = 1200` | — | — | 需 `terrainTag == 3` |
-| pipe | — | 邊容量 `CAP = 60 u/s` | — | — | 串聯 `q = P_SRC / N` |
+| pipe | — | 邊容量 `CAP = 60 u/s` | — | — | 串聯 `q = min(CAP, P_SRC/(N+1))` |
 
 可達流量（串聯 N 格、無分支）：
 

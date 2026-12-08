@@ -155,6 +155,25 @@ function deliveryChecks(build) {
   add('gzip size inside the 450,000 B budget', build.gz <= 450000, build.gz + ' B');
 }
 
+// Z01/Z02 (docs/acceptance.md): the tick path is scanned for allocation syntax and then run for
+// 10,000 ticks in a child process to see whether the heap actually grows.
+function allocChecks() {
+  const cp = require('child_process');
+  const hot = cp.spawnSync(process.execPath, [path.join(ROOT, 'tools', 'hotscan.js')], { encoding: 'utf8' });
+  const hotOut = ((hot.stdout || '') + (hot.stderr || '')).trim();
+  const hits = /(\d+) hit\(s\)/.exec(hotOut);
+  add('Z01 the hot region scan finds no allocation',
+    hot.status === 0 && !!hits && hits[1] === '0',
+    hits ? hits[1] + ' hit(s), exit ' + hot.status : hotOut.split('\n').slice(0, 3).join(' / '));
+
+  const alloc = cp.spawnSync(process.execPath, [path.join(ROOT, 'tests', 'alloc.js')], { encoding: 'utf8' });
+  const aOut = ((alloc.stdout || '') + (alloc.stderr || '')).trim();
+  const growth = /growth over \d+ ticks = (-?\d+) B/.exec(aOut);
+  add('Z02 10000 ticks grow the Node heap by less than 256 KB',
+    alloc.status === 0 && !!growth && Number(growth[1]) < 262144,
+    growth ? growth[1] + ' B (limit 262144)' : aOut.split('\n').slice(0, 3).join(' / '));
+}
+
 (async () => {
   require('../src/ns.js');            // defines globalThis.AF for every module below
   const L = require('../src/layout.js');
@@ -168,9 +187,10 @@ function deliveryChecks(build) {
 
   const build = require('../tools/build.js').build();
   deliveryChecks(build);
+  allocChecks();
 
   if (fs.existsSync(path.join(ROOT, 'tests', 'logic.js'))) {
-    require('./logic.js').run(add, L);
+    require('./logic.js').run(add);
   }
   if (WANT_BROWSER && fs.existsSync(path.join(ROOT, 'tests', 'browser.js'))) {
     await require('./browser.js').run(add, { out: path.join(ROOT, '_test') });

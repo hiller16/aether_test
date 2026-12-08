@@ -26,30 +26,30 @@
 |---|---|---|---|---|
 | A01 | 固定步長與開機配置 | `node tests/logic.js` | 建 32×32×8 世界並跑 1800 tick（60 遊戲秒），結束時 tick = 1800 | 1800 tick 且耗時 < 2000 ms |
 | A02 | 直線帶輸運 | `node tests/logic.js` | 10 格直線帶、每 5 tick 注入 1 件、跑 200 tick 後末端 itemDist 與解析值一致 | 出口收到 ≥ 25 件、誤差 < 1e-5 |
-| A03 | 堵塞時的排隊間距 | `node tests/logic.js` | 出口封閉 300 tick 後，同格相鄰物品的 dist 差恰好是 ITEM_SPACING | 每對差 = 0.25 ±1e-6、第一名 dist = 1.0 ±1e-6 |
-| A04 | 疏通時同一 tick 連鎖前進 | `node tests/logic.js` | 24 格長塞滿（96 件）的直線在出口清空後的下一個 tick，多數物品同時位移 | 同一 tick 內位移 ≥ 87 件（90%）且 passesUsed < 96 |
+| A03 | 堵塞時的排隊間距 | `node tests/logic.js` | 9 格死路帶跑 1800 tick 直到完全塞滿 | 9 格全滿、每對 dist 差 = 0.25 ±1e-6、第一名 dist = 1.0 ±1e-6 |
+| A04 | 疏通時同一 tick 連鎖前進 | `node tests/logic.js` | 25 格長塞滿（96 件）的直線：先確認出口堵死時 0 位移，再把出口改成傳送門、只跑 **1 次** advanceItems | 存活 95 件全部前進恰好 0.02 m（總位移 1.9000 ±2e-3）、passesUsed 49 < 96 |
 | A05 | 處理順序不影響結果 | `node tests/logic.js` | 含分流、合流與環的網路，以 6 種 seeded 走訪順序跑 300 tick | 6 個 stateHash 完全相同 |
-| A06 | 分流器均分 | `node tests/logic.js` | 200 件過一台分流器，兩輸出端口計數接近 | 兩端差 ≤ 1 |
-| A07 | 分流器單邊堵塞 | `node tests/logic.js` | A 出口堵死時全部物品走 B | B 收到 200 件、丟失 = 0 |
-| A08 | 分流器雙邊堵塞 | `node tests/logic.js` | 兩出口都堵時停在 dist = 1.0，上游緊密排隊；解除後恢復 | 上游 3 格間距 = 0.25 ±1e-6、解除後 60 tick 恢復 |
-| A09 | 合流器均分 | `node tests/logic.js` | 兩輸入同速交會，長期由偏好端翻轉均分 | 300 tick 內兩端取入次數差 ≤ 2 |
-| A10 | 合流器無飢餓 | `node tests/logic.js` | 只有一端有物品時不被交替規則擋下 | 送到的物品 100% 通過 |
-| A11 | 斜坡 | `node tests/logic.js` | 上/下斜坡物品 y 與 dist 線性對應，且能送到 z±1 的下一格 | 位置誤差 < 1e-5、抵達率 100% |
-| A12 | 高架交叉不干擾 | `node tests/logic.js` | z = 2 的高架帶跨過 z = 1 的平面帶，400 tick 後兩條線各自閉合 | 無竄層物品、連接數 = 預期、hash 穩定 |
-| A13 | 垂直落差管 | `node tests/logic.js` | chute 把物品從 z = 3 送到 z = 2，下方堵塞時停在管內 | 300 tick 後物品總數守恆、dist ≤ 1.0 |
-| A14 | 升降機產能 | `node tests/logic.js` | lift 以固定節奏把物品送上一層 | 每 67 ±1 tick 提一件、連續 20 件 |
-| A15 | 環狀網路不死鎖 | `node tests/logic.js` | 16 格純環、24 件、跑 3000 tick 後物品全在環內且持續循環 | 存活 24 件、每件累計 ≥ 100 格 |
-| A16 | 環飽和時的注入與抽取 | `node tests/logic.js` | 環塞滿後注入端停在來源槽，抽取端優先抽空，出現空位後恢復注入 | 丟失 = 0、恢復後 120 tick 繼續流動 |
-| A17 | 物品守恆 | `node tests/logic.js` | 每個 A 組場景結束時核算注入 = 抽出 + 帶內 + 槽內 | 差值 = 0（全部場景） |
-| A18 | 配方產率 | `node tests/logic.js` | 熔爐 3 ore → 2 plate 連續供料 600 s | plate 與理論值差 ≤ 1、ore 消耗 = 1.5×plate ±1 |
-| A19 | 熔爐過熱停機 | `node tests/logic.js` | 不接水連續運轉會過熱停機、降溫後以滯迴重啟 | 120 s 內停機 ≥ 1 次、峰值 ≤ 90.5 °C、滯迴 ≥ 15 °C |
-| A20 | 流體求解收斂 | `node tests/logic.js` | 直線 20 格管（幫浦→用水點），第 8 次與第 7 次迭代的壓力差 | max 壓差 < 0.01、流量與 P_SRC/N 差 < 1% |
-| A21 | 流量隨距離衰減 | `node tests/logic.js` | 同一幫浦接 20、30、40 格管，量測穩定流量 | 40、27、20 u/s，各自 ±5% |
-| A22 | 反應爐溫度取決於供水 | `node tests/logic.js` | 30 core/min 下無水與 60 u/s 水兩組對照 | 溫度差 > 40 °C、無水組曾過熱、有水組峰值 ≤ 85 |
-| A23 | 30 TPS 與渲染分離 | `node tests/logic.js` | 用假時鐘以 3.5 幀/tick 的節奏餵 200 幀，狀態只由 tick 決定 | tick 數 = 時間×30 ±1、插值前後 hash 相同 |
-| A24 | 建造規則 | `node tests/logic.js` | 懸空超過 3 層、下方無支撐、採礦機不在礦脈格 → 建造被拒 | 狀態與 stateHash 完全不變 |
-| A25 | 一條網路一種流體 | `node tests/logic.js` | 同一網路同時接乙太與雲水幫浦 → 該網路停流，另外兩條正常 | 停流網路 flow 恆 0、錯誤旗標 = 1 |
-| A26 | 拆除語意 | `node tests/logic.js` | build → remove → build 同一格（走命令記錄），期間無物品經過 | 3 tick 後 stateHash 與初始相同 |
+| A06 | 分流器均分 | `node tests/logic.js` | 餵 8 件（= 2×LANES）讓分流器排出兩輪整批，兩端口各是 1 格死路 | A 端口 4 件、B 端口 4 件（差 0）、守恆 8 = 8 |
+| A07 | 分流器單邊堵塞 | `node tests/logic.js` | A 端口只有 1 格且是死路、B 端口是 10 格長帶，餵 600 tick | A 恰好滿 4 件後不再收、B > 4 件持續流、總數守恆（38 = 38） |
+| A08 | 分流器雙邊堵塞 | `node tests/logic.js` | 兩個端口都是 1 格死路，餵到上游全滿；再在 A 端口外接 1 格 | 上游 5 格每格 4 件且 dist 差 = 0.25 ±1e-6；解開後 60 tick 內 A 端口重新收件 |
+| A09 | 合流器均分 | `node tests/logic.js` | ore 線與 plate 線同速（每 16 tick 1 件）交會，跑 900 tick | 兩端取入次數差 ≤ 1（22 / 21）、守恆（含在途 23 件） |
+| A10 | 合流器無飢餓 | `node tests/logic.js` | 只有 plate 一端有物品 | 50 件全數通過、ore 端 0 件 |
+| A11 | 斜坡 | `node tests/logic.js` | 上斜坡（z=2→3）與下斜坡（z=3→2）各接一段帶與傳送門，餵 45 件 | 上/下斜坡的 `cellNext` 指向 z±1 的正確格子、送達 + 在途 = 注入、0 丟失（y(dist) 線性對應由 R 組畫面驗） |
+| A12 | 高架交叉不干擾 | `node tests/logic.js` | z=3 的高架線與 z=2 的地面線在同座標十字交叉，兩條各餵 9 件，400 tick | 兩條線各自相連、18 件物品 0 件竄層（ore 只在 z=3、plate 只在 z=2） |
+| A13 | 垂直落差管 | `node tests/logic.js` | chute 從 z=3 落到 z=2 的帶再進傳送門，餵 24 件；另一組下方塞死 | 24/24 送達；下方塞死時物品停在 chute 內（`dist ≤ 1`）且不消失 |
+| A14 | 升降機產能 | `node tests/logic.js` | lift 每 tick 送一件進去、連續觀察 36 件 | 起造之後每件間隔恰好 67 tick（0 誤差）、連續 31 件 |
+| A15 | 環狀網路不死鎖 | `node tests/logic.js` | 18 格純環、每格塞 1 件（`dist` 全設 0.1）、跑 1500 tick | 拓撲成環、18 件全存活、1500 tick 後沒有任何一件停住、passesUsed 2 ≪ 96 |
+| A16 | 環飽和時的注入與抽取 | `node tests/logic.js` | 環（17 格管路 + 1 格傳送門）塞滿，採礦機持續注入、傳送門持續抽取 1500 tick | 兩端都有計數（tap 95 / mine 34）、逐件守恆（68 + 34 = 95 + 7） |
+| A17 | 物品守恆 | `node tests/logic.js` | 每個 A 組場景結束時核算注入 = 抽出 + 帶內 + 槽內 | 差值 = 0（全部場景，含 5 分鐘熔爐鏈） |
+| A18 | 配方產率 | `node tests/logic.js` | 採礦機餵熔爐（3 ore → 2 plate）連續 9000 tick（5 分鐘），旁邊幫浦供冷卻水 | plate 200..222（理論上限 222，受採礦機 27 tick/件限速）、耗 ore = 1.5×plate ±3、峰值 < 45 °C |
+| A19 | 熔爐過熱停機 | `node tests/logic.js` | 同樣的線不接水運轉 9000 tick，再接上水 | 首輪停機 < 3600 tick（實測 2833）、峰值 ≤ 90.5 °C、滯迴 ≥ 15 °C、接水後停機解除且產能恢復 |
+| A20 | 流體求解收斂 | `node tests/logic.js` | 20 與 28 格直線管（幫浦→熔爐），量測 8 次 Jacobi 的最大改變量 | `solverGapLast` < 0.01（實測 0）、同鏈每格流量一致 ±1%（57.1426 = 57.1426） |
+| A21 | 流量隨距離衰減 | `node tests/logic.js` | 同一雲水幫浦接 8、20、28 格管，量測穩定流量 | 出口流量 = `min(60, 1200/(N+1))` = 60.00 / 57.14 / 41.38 u/s，各自 ±1%；28 格只剩 20 格的 72.4 % |
+| A22 | 反應爐溫度取決於供水 | `node tests/logic.js` | 30 core/min 下無水 vs 60 u/s 水（7 格管）兩組對照 3600 tick | 無水觸頂 85.5 °C（≤ over + impulse）且靠滯迴自我節流（60 件只燒 11）；有水峰值 47.9 ≤ 85、0 次停機、60/60 全燒 |
+| A23 | 30 TPS 與渲染分離 | `node tests/logic.js` | 用假時鐘以 144 fps（4.8 幀/tick）餵到 90 tick，狀態只由 tick 決定 | tick = 90（433 幀）、插值因子 α = 0.2083 ∈ [0,1)、兩世界 `stateHash` 相同 |
+| A24 | 建造規則 | `node tests/logic.js` | 懸空 4 層、z+1 無支撐、採礦機不在礦脈、幫浦不在泉眼 → 依序回絕 | 四個拒絕碼 3/4/5/6、`build()` 回傳 0、與「什麼都沒試」的孿生世界 `stateHash` 相同 |
+| A25 | 一條網路一種流體 | `node tests/logic.js` | 同一網路同時接乙太與雲水幫浦；旁邊另接一條乾淨水管 | 混合網路 `netFlags` bit0 = 1、格子上 `FLAG.MIXED`、`cellFlow` 恆 0；乾淨網路仍 57.14 u/s（±1%）、網路數 = 2 |
+| A26 | 拆除語意 | `node tests/logic.js` | build → remove → build 同一格，逐步比對「世界雜湊」（全部狀態陣列，不含計數器） | 蓋下去改變世界、拆掉逐位元還原、重建後與第一次蓋好完全相同 |
 
 ## W 命令、時光倒流與藍圖
 

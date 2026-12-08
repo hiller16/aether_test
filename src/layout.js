@@ -51,6 +51,7 @@
 
   // --- A. live state: the only arrays a keyframe has to hold --------------------
   def('cellKind', 'Uint8Array', NC, 'state', 'type id low nibble, rotation high nibble');
+  def('cellFlags', 'Uint8Array', NC, 'state', 'bit0 overheated (latched), bit1 mixed fluid, bit2 accepted an item this tick, bit3 starved');
   def('cellProg', 'Float32Array', NC, 'state', 'machine cycle progress 0..1');
   def('cellTemp', 'Float32Array', NC, 'state', 'machine temperature (C), game value');
   def('cellFluid', 'Float32Array', NC, 'state', 'fluid units held in this cell');
@@ -61,6 +62,9 @@
   def('cellLaneCount', 'Uint8Array', NC, 'state', 'occupied item lanes of this cell');
   def('itemDist', 'Float32Array', NI, 'state', '1-D distance along the belt segment');
   def('itemKind', 'Uint8Array', NI, 'state', 'item kind of the lane (0 = empty lane)');
+  // 16 counters (delivered per item kind, built, removed, discarded, peak temperature...),
+  // part of the state so a keyframe restores them and the level goals stay reproducible.
+  def('stats', 'Float32Array', 16, 'state', 'level/statistics counters, indices fixed in sim.js');
 
   const stateBytes = arrays.reduce(sumBytes, 0);
   function sumBytes(acc, a) { return a.group === 'state' ? acc + a.bytes : acc; }
@@ -73,9 +77,23 @@
   def('cellInMask', 'Uint8Array', NC, 'derived', 'bitmask of the 4/8 cells feeding this one');
   def('fluidNet', 'Int16Array', NC, 'derived', 'fluid network id, -1 outside a network');
   def('pressPrev', 'Float32Array', NC, 'derived', 'pressure solver double buffer (swap without allocating)');
-  def('queue', 'Uint16Array', NC, 'derived', 'scratch BFS queue, built once per tick');
-  def('dirty', 'Uint16Array', NC, 'derived', 'scratch dirty list, built once per tick');
-  def('passMark', 'Uint8Array', NC, 'derived', 'per-pass visit marks');
+  // Arc-length the front item of each lane wants to reach this tick (dist + speed), snapshotted
+  // once so applying it is idempotent and the fix point does not depend on visit order.
+  def('wantDist', 'Float32Array', NI, 'derived', 'desired distance for the advance fix-point');
+  def('queue', 'Uint16Array', NC, 'derived', 'scratch BFS queue for the fluid network search');
+  def('netList', 'Uint16Array', NC, 'derived', 'fluid cells grouped by network, the solver walk order');
+  // Compact per-role cell lists, rebuilt only when the topology changes: a tick then walks the
+  // cells that matter (a few hundred) instead of all 8192 cells.
+  def('listPath', 'Uint16Array', NC, 'derived', 'cells that hold item lanes: belts, ramps, chute, lift, splitter, merger, machines');
+  def('listFluid', 'Uint16Array', NC, 'derived', 'fluid cells in ascending order (the network search input)');
+  def('listMachine', 'Uint16Array', NC, 'derived', 'powered devices: mine, furnace, forge, reactor, pump, lift');
+  def('listCount', 'Uint16Array', 4, 'derived', 'entry counts of listPath, listFluid, listMachine, netList');
+  // Per fluid network (id = index here), filled by the same BFS that fills listFluid.
+  def('netStart', 'Uint16Array', 256, 'derived', 'first index of the network inside listFluid');
+  def('netSize', 'Uint16Array', 256, 'derived', 'cells in the network');
+  def('netFluid', 'Uint8Array', 256, 'derived', 'fluid type the network carries');
+  def('netFlags', 'Uint8Array', 256, 'derived', 'bit 0 = more than one source fluid (mixed, no flow)');
+  def('netCount', 'Uint16Array', 1, 'derived', 'number of fluid networks');
 
   // --- C. rewind history -------------------------------------------------------
   def('histStore', 'RawBytes', KF_DEPTH * KF_BYTES, 'history', 'keyframe ring, ' + KF_DEPTH + ' x ' + KF_BYTES + ' B');

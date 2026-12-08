@@ -3,6 +3,7 @@
   "scripts": [
     "ns.js",
     "layout.js",
+    "defs.js",
     "prng.js",
     "grid.js",
     "sim.js",
