@@ -273,6 +273,7 @@
       while (acc >= DT) {
         AF.RENDER.snapshotPrev(ren);
         AF.SIM.step(sim);
+        AF.FIELD.upload(gpu.field, sim.s);     // one writeBuffer of the boundary conditions (G05)
         acc -= DT;
       }
       gameT += dt;
@@ -327,6 +328,7 @@
       for (let i = 0; i < warm; i++) AF.SIM.step(sim);
       bindInput();
       api.debug = { ren: ren, cam: cam, gpu: gpu, sim: sim };
+      api.field = AF.FIELD.hooks(gpu.field, sim);   // acceptance probes (docs/acceptance.md G/Z)
       api.gpu = 'ok';
       if (boot && boot.classList) boot.classList.add('live');
       last = performance.now();

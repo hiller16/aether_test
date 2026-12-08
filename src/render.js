@@ -48,9 +48,17 @@
       geom: geom, index: comb.index, base: comb.base, stride: comb.stride,
       islandBase: comb.stride * comb.parts, islandCount: island.count,
       islandVerts: island.data.length / M.VERT_FLOATS,
-      textures: tex.list, perm: tex.perm
+      textures: tex.list, perm: tex.perm,
+      simUpload: sim.s.simUpload            // the per tick upload the GPU field reads
     };
   }
+
+  // Which parts let the GPU field set their emissive instead of the CPU: 1 = fluid glow,
+  // 2 = heat glow. See src/shaders/common.wgsl (the emissive channel).
+  const FIELD_SEL = new Int32Array(16);
+  FIELD_SEL[M.PART.PIPE_FLUID] = 1;
+  FIELD_SEL[M.PART.COIL] = 2;
+  FIELD_SEL[M.PART.MOUTH] = 2;
 
   // ---- instance writer ---------------------------------------------------------
   // Layout matches AF.LAYOUT.INSTANCE_BYTES: posScale(4) quat(4) misc(4) with
@@ -78,7 +86,7 @@
       // The cut sits above the brightest cloud sea puff (~1.5 linear) and below every emissive
       // part, so a large bright background cannot add a screen wide veil over the island.
       sunI: 3.40, exposure: 0.95, shadowOn: 1, bloomOn: 1, bloomCut: 1.70, bloomSpread: 2.6,
-      bloomGain: 3.2, drawsLast: 0
+      bloomGain: 3.2, hazeOn: 1, drawsLast: 0
     };
     // one instance holding the whole island shell: identity transform, own vertex range
     gpu.bufIsland = device.createBuffer({
@@ -178,6 +186,7 @@
         const e = (kind * list.perKind + i) * list.entry;
         const part = list.table[e] | 0;
         let mat = list.table[e + 1], emis = 0, phase = 0, scale = list.table[e + 7];
+        const sel = FIELD_SEL[part];
         let ox = list.table[e + 2], oy = list.table[e + 3], oz = list.table[e + 4] + BASE_Z[kind];
         switch (part) {
           case PART.ROLLER: phase = spin; break;
@@ -205,7 +214,7 @@
         const wx = px + (ox * cosR - oy * sinR);
         const wy = py + (ox * sinR + oy * cosR);
         putInst(a, n * IFLOATS, wx, wy, pz + oz, scale, q[0], q[1], q[2], q[3],
-          r.gpu.partBase[part], phase, hot ? emis * 0.3 : emis, mat + 1);
+          r.gpu.partBase[part], phase, hot ? emis * 0.3 : emis, mat + 1 + sel * 16);
         n++;
       }
     }
@@ -269,7 +278,8 @@
       const ox = list.table[e + 2], oy = list.table[e + 3], oz = list.table[e + 4] + BASE_Z[kind];
       putInst(r.ghostArr, i * IFLOATS, px + ox * cosR - oy * sinR, py + ox * sinR + oy * cosR,
         pz + oz, 1, r.q[0], r.q[1], r.q[2], r.q[3],
-        r.gpu.partBase[list.table[e] | 0], 0, 0, list.table[e + 1] + 1);
+        r.gpu.partBase[list.table[e] | 0], 0, 0,
+        list.table[e + 1] + 1 + FIELD_SEL[list.table[e] | 0] * 16);
     }
     r.gpu.device.queue.writeBuffer(r.gpu.bufGhost, 0, r.ghostArr, 0, count * IFLOATS);
     r.nGhost = count;
@@ -289,6 +299,7 @@
     sc[64] = time; sc[65] = (2 * cam.sunSpan) / AF.GPU.SHADOW;
     sc[66] = r.shadowOn; sc[67] = r.exposure;
     sc[68] = r.bloomOn; sc[69] = r.bloomCut; sc[70] = r.bloomSpread; sc[71] = r.bloomGain;
+    // scene.params.w is the bloom strength; the haze reads its own constants (binding 15)
     AF.GPU.uploadScene(gpu);
   }
 
@@ -325,6 +336,10 @@
     d.frame = 0;
     const enc = device.createCommandEncoder();
 
+    // The field advances first (3 compute passes, four dispatches) so every pass below reads
+    // the values this frame produced, and never the buffer a dispatch is writing.
+    AF.FIELD.step(gpu.field, enc);
+
     if (r.shadowOn) {
       d.begin('shadow', enc.beginRenderPass(gpu.descShadow));
       d.inner.setBindGroup(0, gpu.bgShadow);      // binding 2 must not be the live depth target
@@ -339,6 +354,21 @@
       d.draw(r.islandCount);
       d.end();
     }
+
+    // Depth prepass (plan 8, pass 4): the island, the buildings and the items once more into the
+    // single sampled depth texture the heat haze pass reads.
+    d.begin('depthPre', enc.beginRenderPass(gpu.descDepthPre));
+    d.inner.setBindGroup(0, gpu.bgWrite);
+    d.inner.setIndexBuffer(gpu.indexBuf, 'uint16');
+    d.inner.setPipeline(gpu.pipes.depthRock);     // same displacement as in the colour pass
+    d.inner.setVertexBuffer(0, gpu.bufIsland);
+    d.draw(r.islandCount);
+    d.inner.setPipeline(gpu.pipes.depthParts);
+    d.inner.setVertexBuffer(0, gpu.bufPart);
+    d.drawIndexed(gpu.indexCount, r.nParts);
+    d.inner.setVertexBuffer(0, gpu.bufItem);
+    d.drawIndexed(gpu.indexCount, r.nItems);
+    d.end();
 
     d.begin('sky', enc.beginRenderPass(gpu.descSky));
     d.inner.setBindGroup(0, gpu.bgWrite);         // this pass writes hdr, so it must not sample it
@@ -376,15 +406,23 @@
       fsPass(d, enc, 'bloomUpV', gpu.descBloom0, gpu.bgBloom1, gpu.pipes.bloomUpV);
     }
 
+    // Heat haze (plan 8, pass 13): always one draw so the pass layout cannot change between
+    // frames. With the haze off the same pass copies the frame through instead of displacing it,
+    // which is what R09 compares against.
+    fsPass(d, enc, 'distort', gpu.descDistort, gpu.bgDistort,
+      r.hazeOn > 0 ? gpu.pipes.haze : gpu.pipes.hazeOff);
+
     gpu.descPost.colorAttachments[0].view = gpu.ctx.getCurrentTexture().createView();
     d.begin('composite', enc.beginRenderPass(gpu.descPost));
-    d.inner.setBindGroup(0, gpu.bgComposite);     // reads the resolved hdr plus the bloom
+    // The composite reads the hazed frame; with the haze off it reads the HDR resolve directly.
+    d.inner.setBindGroup(0, r.hazeOn > 0 ? gpu.bgCompositeDist : gpu.bgComposite);
     d.inner.setPipeline(gpu.pipes.composite);
     d.draw(3);
     d.end();
 
     device.queue.submit([enc.finish()]);
     d.close();
+    AF.FIELD.frameClose(gpu.field);
     r.drawsLast = d.frame;
   }
 

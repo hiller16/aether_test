@@ -47,6 +47,38 @@
     ]
   };
 
+  // Counters that prove the two zero-allocation acceptance items without a profiler:
+  //   Z04  no GPU object is created after the world is warm (create* counts must stop),
+  //   G04  nothing is mapped back on the simulation path (mapAsync stays at zero while counting).
+  // They wrap the device itself, so a call the frame loop forgets cannot slip past unnoticed.
+  function wrapDevice(device) {
+    const c = { buffer: 0, texture: 0, sampler: 0, bindGroup: 0, renderPipeline: 0,
+      computePipeline: 0, shaderModule: 0 };
+    const wrap = (name, key) => {
+      const orig = device[name].bind(device);
+      device[name] = function (desc) { c[key]++; return orig(desc); };
+    };
+    wrap('createBuffer', 'buffer');
+    wrap('createTexture', 'texture');
+    wrap('createSampler', 'sampler');
+    wrap('createBindGroup', 'bindGroup');
+    wrap('createRenderPipeline', 'renderPipeline');
+    wrap('createComputePipeline', 'computePipeline');
+    wrap('createShaderModule', 'shaderModule');
+    device.counters = c;
+    // mapAsync lives on GPUBuffer (the current spec), so the counter has to wrap it here rather
+    // than at the queue. Nothing in the shipped frame loop maps anything, so a non zero count
+    // means somebody added a read back to the production path.
+    device.mapCalls = 0;              // only while mapCounting is on (the acceptance window)
+    device.mapCallsAll = 0;           // every call, including the test hooks
+    device.mapCounting = 0;
+    device.mapAsyncWrap = function (buffer, offset, size) {
+      device.mapCallsAll++;
+      if (device.mapCounting) device.mapCalls++;
+      return buffer.mapAsync(GPUMapMode.READ, offset, size);
+    };
+  }
+
   async function create(canvas) {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('no WebGPU adapter');
@@ -57,6 +89,7 @@
         maxVertexAttributes: 8
       }
     });
+    wrapDevice(device);
     const ctx = canvas.getContext('webgpu');
     const format = navigator.gpu.getPreferredCanvasFormat();
     ctx.configure({ device: device, format: format, alphaMode: 'opaque' });
@@ -67,9 +100,11 @@
     return gpu;
   }
 
-  // assets: { geom, index, textures: [{name,size,data,rg}], perm: Uint32Array(128), mats: MATERIALS }
+  // assets: { geom, index, textures: [{name,size,data,rg}], perm: Uint32Array(128), mats: MATERIALS,
+  //          simUpload: the SoA per tick upload buffer }
   function init(gpu, assets) {
     const device = gpu.device, q = device.queue;
+    gpu.simUpload = assets.simUpload;          // field.js reads and writes this one array
     const geomSize = assets.geom.byteLength;
     gpu.geomBuf = device.createBuffer({ size: geomSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     q.writeBuffer(gpu.geomBuf, 0, assets.geom);
@@ -150,6 +185,22 @@
     gpu.bloomW = 480; gpu.bloomH = 300; gpu.smallW = 240; gpu.smallH = 150;
     blt('bl0', 480, 300); blt('bl1', 480, 300); blt('bs0', 240, 150); blt('bs1', 240, 150);
 
+    // The depth prepass (plan 8, pass 4) writes this single sampled texture, which the heat haze
+    // pass reads to rebuild a world position. A multisampled depth cannot be resolved and read on
+    // every backend (the resolve came out empty on this one), so the haze gets its own copy.
+    gpu.depthRes = device.createTexture({
+      size: [W, H], format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    gpu.depthResView = gpu.depthRes.createView();
+
+    // Heat haze target (plan 8, pass 13). The composite reads this instead of the HDR resolve.
+    gpu.dist = device.createTexture({
+      size: [W, H], format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    gpu.distView = gpu.dist.createView();
+
     const bgLayout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
@@ -164,36 +215,32 @@
         { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 10, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }
+        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        // The GPU field: 12 is what the renderers read (always bufA, see src/field.js), 13 is the
+        // write side of one compute dispatch, 14 the per tick upload and 15 the field constants.
+        { binding: 12, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 14, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 15, visibility: GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }
       ]
     });
-    gpu.bindGroup = device.createBindGroup({
-      layout: bgLayout,
-      entries: [
-        { binding: 0, resource: { buffer: gpu.uboScene } },
-        { binding: 1, resource: { buffer: gpu.uboMats } },
-        { binding: 2, resource: gpu.shadowView },
-        { binding: 3, resource: gpu.shadowSampler },
-        { binding: 4, resource: gpu.tex.rockNoise.createView() },
-        { binding: 5, resource: gpu.tex.detailNoise.createView() },
-        { binding: 6, resource: gpu.tex.cloudNoise.createView() },
-        { binding: 7, resource: gpu.sampler },
-        { binding: 8, resource: { buffer: gpu.uboPerm } },
-        { binding: 9, resource: gpu.hdrView },
-        { binding: 10, resource: gpu.sampler },
-        { binding: 11, resource: { buffer: gpu.geomBuf } }
-      ]
-    });
-    // A pass may not sample a texture it is also writing. The shared bind group therefore gets two
-    // small variants: one with a dummy in the shadow slot (used by the shadow pass) and one with a
-    // dummy in the HDR slot (used by the passes that resolve into hdr).
     gpu.dummyDepth = device.createTexture({
       size: [4, 4], format: 'depth24plus', usage: GPUTextureUsage.TEXTURE_BINDING
     });
     gpu.dummyHdr = device.createTexture({
       size: [4, 4], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING
     });
-    const variant = (shadowSlot, hdrSlot, bloomSlot) => device.createBindGroup({
+    gpu.dummyDepthView = gpu.dummyDepth.createView();
+    gpu.dummyHdrView = gpu.dummyHdr.createView();
+
+    // A render pass may not bind the field read only in slot 12 and read write in slot 13 at the
+    // same time, so the write slot of every render bind group points at this 16 byte scratch.
+    gpu.fieldDummy = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
+    // One helper builds every bind group of the program, the render passes and the compute passes
+    // alike, so the 16 slots can never drift apart. A pass may not sample what it writes, which is
+    // what the dummy slots are for: the shadow pass gets a dummy depth view, the passes that
+    // resolve into hdr get a dummy hdr view.
+    gpu.makeBG = (shadowSlot, hdrSlot, bloomSlot, fieldRO, fieldRW, upBuf, metaBuf) => device.createBindGroup({
       layout: bgLayout,
       entries: [
         { binding: 0, resource: { buffer: gpu.uboScene } },
@@ -207,26 +254,37 @@
         { binding: 8, resource: { buffer: gpu.uboPerm } },
         { binding: 9, resource: hdrSlot },
         { binding: 10, resource: gpu.sampler },
-        { binding: 11, resource: { buffer: gpu.geomBuf } }
+        { binding: 11, resource: { buffer: gpu.geomBuf } },
+        { binding: 12, resource: { buffer: fieldRO || gpu.field.bufA } },
+        { binding: 13, resource: { buffer: fieldRW || gpu.fieldDummy } },
+        { binding: 14, resource: { buffer: upBuf || gpu.field.upBuf } },
+        { binding: 15, resource: { buffer: metaBuf || gpu.field.metaBuf } }
       ]
     });
-    gpu.bgShadow = variant(gpu.dummyDepth.createView(), gpu.dummyHdr.createView());
-    gpu.bgWrite = variant(gpu.shadowView, gpu.dummyHdr.createView());
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bgLayout] });
+    gpu.pipelineLayout = pipelineLayout;
+    gpu.field = AF.FIELD.create(gpu);        // src/field.js: field buffers, compute pipelines
+    const variant = gpu.makeBG;
+    gpu.bgShadow = variant(gpu.dummyDepthView, gpu.dummyHdrView);
+    gpu.bgWrite = variant(gpu.shadowView, gpu.dummyHdrView);
     gpu.bgRead = variant(gpu.shadowView, gpu.hdrView);
     // One bind group per bloom source: binding 9 is the sampled texture, and the composite gets
     // the finished bloom in binding 6 next to the HDR scene in binding 9.
-    gpu.bgBloom0 = variant(gpu.dummyDepth.createView(), gpu.bl0View);
-    gpu.bgBloom1 = variant(gpu.dummyDepth.createView(), gpu.bl1View);
-    gpu.bgBloomS0 = variant(gpu.dummyDepth.createView(), gpu.bs0View);
-    gpu.bgBloomS1 = variant(gpu.dummyDepth.createView(), gpu.bs1View);
-    gpu.bgComposite = variant(gpu.dummyDepth.createView(), gpu.hdrView, gpu.bl0View);
+    gpu.bgBloom0 = variant(gpu.dummyDepthView, gpu.bl0View);
+    gpu.bgBloom1 = variant(gpu.dummyDepthView, gpu.bl1View);
+    gpu.bgBloomS0 = variant(gpu.dummyDepthView, gpu.bs0View);
+    gpu.bgBloomS1 = variant(gpu.dummyDepthView, gpu.bs1View);
+    gpu.bgComposite = variant(gpu.dummyDepthView, gpu.hdrView, gpu.bl0View);
+    // The haze samples the resolved depth in slot 2 and the HDR scene in slot 9; the composite
+    // then reads the hazed frame instead of the raw one.
+    gpu.bgDistort = variant(gpu.depthResView, gpu.hdrView);
+    gpu.bgCompositeDist = variant(gpu.dummyDepthView, gpu.distView, gpu.bl0View);
     gpu.bgLayout = bgLayout;
-
-    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bgLayout] });
-    gpu.pipelineLayout = pipelineLayout;
 
     const depthState = { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' };
     const depthReadOnly = { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' };
+    // The depth prepass target is single sampled 32 bit float, so the haze pass can read it back.
+    const depthPre = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' };
     const blendAlpha = {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
       alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }
@@ -253,6 +311,8 @@
     gpu.pipes = {
       shadowParts: mk('shadow', 'vsParts', null, null, depthState, false),
       shadowRock: mk('shadow', 'vsRock', null, null, depthState, false),
+      depthParts: mk('shadow', 'vsPartsCam', null, null, depthPre, false),
+      depthRock: mk('shadow', 'vsRockCam', null, null, depthPre, false),
       opaque: mk('pbr', 'vsParts', 'fsPbr', [HDR], depthState, true),
       rock: mk('pbr', 'vsRock', 'fsPbr', [HDR], depthState, true),
       cloud: mk('pbr', 'vsCloud', 'fsCloud', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
@@ -263,6 +323,8 @@
       bloomDownV: mk('bloom', 'vsFs', 'fsDownV', [HALF], undefined, false, false),
       bloomUpH: mk('bloom', 'vsFs', 'fsUpH', [HALF], undefined, false, false),
       bloomUpV: mk('bloom', 'vsFs', 'fsUpV', [HALF], undefined, false, false),
+      haze: mk('distort', 'vsHaze', 'fsHaze', [{ format: 'rgba16float' }], undefined, false, false),
+      hazeOff: mk('distort', 'vsHaze', 'fsPassthrough', [{ format: 'rgba16float' }], undefined, false, false),
       composite: mk('composite', 'vsComposite', 'fsComposite', [{ format: gpu.format }], undefined, false, false)
     };
 
@@ -274,6 +336,12 @@
     gpu.descSky = {
       label: 'sky',
       colorAttachments: [{ view: gpu.hdrMsView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }]
+    };
+    // Depth prepass (plan 8, pass 4). The haze pass needs one sampled depth value per pixel and a
+    // multisampled attachment cannot hand one out, so the geometry is drawn once more in here.
+    gpu.descDepthPre = {
+      label: 'depthPre', colorAttachments: [],
+      depthStencilAttachment: { view: gpu.depthResView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' }
     };
     gpu.descScene = {
       label: 'scene',
@@ -291,6 +359,7 @@
     gpu.descBloom1 = pass('bloomUpH', gpu.bl1View);
     gpu.descSmall0 = pass('bloomDownH', gpu.bs0View);
     gpu.descSmall1 = pass('bloomDownV', gpu.bs1View);
+    gpu.descDistort = pass('haze', gpu.distView);
     return gpu;
   }
 

@@ -2,8 +2,9 @@
 
 ## 0. 現在在哪
 
-**M2 基本渲染完成**（R 組 19 條全綠，`node tests/verify.js --full` 109/109），tag `aether-m2`。
-下一步 M3 GPU 場模擬（compute 流體/熱、管線發光、熱浪扭曲、bloom 已先完成）。
+**M3 GPU 場模擬完成**（G 組 6 條 + R09 + Z03/Z04 全綠，`node tests/verify.js --full` 119/119），
+tag `aether-m3`。每幀 4 個 compute pass／4 次 dispatch + 18 個 draw call。
+下一步 M4 倒帶與藍圖（命令模式 M1 已綁好）。
 
 | 里程碑 | 狀態 |
 |---|---|
@@ -12,7 +13,7 @@
 | 階段三 自審（`docs/reviews/selfreview-01.md`） | 完成（F01–F25） |
 | M1 邏輯核心 | **完成**（54 條邏輯斷言 + Z01/Z02，`npm test` 90/90） |
 | M2 基本渲染 | **完成**（R 組 19 條，`--full` 109/109，每幀 14 draw call） |
-| M3 GPU 場模擬 | 未開始 |
+| M3 GPU 場模擬 | **完成**（G01–G06、R09、Z03、Z04；`--full` 119/119，每幀 18 draw call） |
 | M4 倒帶與藍圖 | 未開始 |
 | M5 關卡與介面 | 未開始 |
 | M6 打磨與效能 | 未開始 |
@@ -160,25 +161,135 @@ R 組的關鍵數字（門檻寫在 `docs/acceptance.md`）：
 7. **R10 的量法會自己被干擾**：原本用全圖差分取幽靈顏色，雲海漂移也被算進去，導致 `--full`（較慢）
    與單跑結果不同。改成只比幽靈投影附近 80×80 px 後穩定。
 
-### 3.3 尚未做（老實寫）
+### 3.3 尚未做（老實寫，M2 視點）
 
-- **R09 熱浪扭曲**、**G 組 compute**（流體／熱的 GPU 場、管線發光）：M3。
 - **R15 粒子池**（煙、火花）：M6。
-- **Z03–Z07**（Chrome 堆積、GPU 物件不重建、HUD 節流、音效節點、白名單呼叫）尚未接進 `--full`；
+- **Z05–Z07**（HUD 節流、音效節點、白名單呼叫）尚未接進 `--full`；
   每幀零配置目前由 Z01 靜態掃描 + Z02 Node 堆積 + 程式結構保證，瀏覽器端的計數器要補。
+  （Z03/Z04 已在 M3 接上，見 §4。）
 - 介面只有一列狀態文字（左上）；建造欄、儀表板、進度條、結算面板、教學、音效是 M5。
 - 倒帶（Z 鍵）、藍圖（框選／旋轉／貼上）是 M4；命令模式已在 M1 就綁好（`pushCommand`）。
 
-### 3.4 下一步（M3 GPU 場模擬）
+### 3.4 M2 留下的四項工作 → 已全部完成於 M3（見 §4）
 
 1. compute pipeline：`fluidStep`／`heatStep`／`emit`（計畫 §8 的 #5–#7），storage buffer 雙緩衝，
-   workgroup 大小固定並用 G04 檢查「與 workgroup 尺寸無關」。
+   workgroup 大小固定並用 G06 檢查「與 workgroup 尺寸無關」。
 2. 每 tick 用 `writeBuffer` 上傳 CPU 邊界條件（流體源位置、機器溫度），**不回讀**。
 3. `distort` pass（R09）+ 讀場做管線發光與熱浪扭曲。
-4. `tests/browser.js` 加 G01–G05，並補 Z03/Z04 的瀏覽器計數器。
+4. `tests/field.js` 加 G01–G06，並補 Z03/Z04 的瀏覽器計數器。
 
-## 4. 接手必讀
+## 4. M3 做了什麼（GPU 場模擬）
 
+計畫：`docs/plans/02-m3-gpu-field.md`（工作包 WP1–WP4、係數表、五條取捨）。
+
+1. `src/field.js`（新）：**場的全部資源與計數器**。`fieldA/fieldB` 各 8192 × 4 float = 131,072 B
+   （合計 262,144 B，與計畫 §5.1 同值），`upBuf` 98,304 B、`metaBuf` 80 B。
+   每 tick `upload()` 把 `(cellFluid, cellTemp, cellFlow)` 塞進 `simUpload` 並一次 `writeBuffer`；
+   每幀 `step()` 發 4 個 compute pass／4 次 dispatch（`csFluid` 兩個 substep、`csHeat`、`csEmit`），
+   讀 A 寫 B、讀 B 寫 A，**偶數次搬移 → 結果永遠落在 `fieldA`**，渲染端只要一份讀場 bind group。
+2. `src/shaders/field.wgsl`（新）：6 鄰域擴散 + upwind 平流 + 邊界條件（平流項乘 `drive`，
+   斷流的格子不會被隔壁推過來的亮度頂住）。場值歸一：`heatRender = (C − AMB)/(HEAT_REF − AMB)`，
+   `HEAT_REF = 60`（＝比環境高 40 °C 算 1.0，再高挾到 1.2）。
+   係數全部寫在 `field.js` 頂端（`HEAT_DIFF 0.45`／`FLUID_DECAY 0.020` 等），改係數不用重建任何東西。
+3. `src/shaders/distort.wgsl`（新）：熱浪扭曲（R09）。由可取樣深度還原世界座標，
+   **從表面往相機退回 1.6 m 沿射線取 4 點**讀場的 `radiance`，用橫向梯度把 HDR 取樣位移
+   （`HAZE_GAIN` 換算成畫素，再除該深度的畫素大小）；`hazeOn = 0` 時同一 pass 走 `fsPassthrough`，
+   所以 R09 的 A/B 兩幀 draw call 數完全一樣。
+4. `src/gpu.js`：bind group layout 加 binding 12–15（場唯讀／場可寫／邊界上傳／場常數），
+   全部 bind group 改由一支 `gpu.makeBG()` 產生；新增 `depthRes`（depth32float 單取樣）
+   與 `dist`（扭曲輸出）兩張圖；**包膜 `device.create*` 與 `GPUBuffer.mapAsync` 計數器**（Z04/G04）。
+5. `src/render.js`：場景後加 **depth prepass**（pass 4b，3 draw），扭曲 pass 插在 bloom 與 composite
+   之間（+1 draw），每幀 14 → **18** draw call；實例 `misc.w` 改成 `palette + 1 + 16·sel`
+   （`sel` 0 = CPU 值、1 = 流體場、2 = 熱場），只有 `PIPE_FLUID`／`COIL`／`MOUTH` 選 1/2。
+6. `src/shaders/common.wgsl`：`glowField`（binding 12）、`glowIndex()`、`emissiveOf()`；
+   `pbr.wgsl` 兩個 vertex stage 改用 `emissiveOf`，`shadow.wgsl` 加 `vsPartsCam`/`vsRockCam`（深度預繪）。
+7. `tests/field.js`（新）：G01–G06、R09、Z03、Z04 共 10 條，已掛進 `tests/verify.js --full`；
+   `tests/browser.js` 的 R03 pass 表加 `depthPre: 3`、`distort: 1`。
+
+### 4.1 M3 驗證（實際跑過的指令與輸出）
+
+| 指令 | 結果 |
+|---|---|
+| `node tools/build.js` | `dist/index.html raw 213004 B (208.0 KiB) / gzip 64245 B`、`index.min.html raw 120438 B / gzip 42729 B` |
+| `node tools/check.js` | 9 項全 ok（自含、無第三方、無 TODO、原生 WebGPU、無 WebGL、raw/gzip 在預算內、min 版較小） |
+| `npm.cmd test`（=`node tests/verify.js`） | `# 90/90 passed (fast, no browser)` |
+| `node tests/field.js` | `# 10/10 passed` |
+| `node tests/verify.js --full` | `# 119/119 passed (with browser)` |
+
+M3 那 10 條的關鍵數字（門檻寫在 `docs/acceptance.md`，**沒有改動**）：
+
+- **G01 compute 有執行**：640 幀，最差幀 **4 pass／4 dispatch**，場 checksum 75.268（非全零）。
+- **G02 熱擴散單調**：100 °C 單格 10 步後 源 0.827／鄰格 0.166（0.201×）／2 格 0.030／4 格 0.00049（5.9e-4×）。
+- **G03 場跟隨 CPU 流量**：把 cell 3269 的 `cellFlow` 釘成 0，30 步後 `0.678 → 0.029`（**−95.8%**，門檻 >50%），
+  隔壁仍有流量的 3270 `0.694 → 0.679`（**97.9%**，門檻 ≥80%）。
+- **G04 不回讀**：4.0 s／121 tick 的正式視窗內 `mapAsync` **0 次**（全程也是 0，hook 的讀回另外計在 `mapCallsAll`）。
+- **G05 邊界上傳**：**121 次 `writeBuffer`／121 tick**（30.2 tick/s），每次 **98,304 B**。
+- **G06 無競爭條件**：workgroup 8／16／64 各 60 步，checksum **108.083／108.083／108.083**。
+- **R09 熱浪**：把 cell 4789 的 `cellTemp` 推到 95 °C（場自己長出熱區），開／關 distort 逐像素比 →
+  熱源投影 140×140 px **20.6% 有位移**（平均差 4.51/255，門檻 >5%），左上低溫區 **0.00%**（門檻 <1%）。
+- **Z03 堆積**：60 s 壓力場景 31 樣本 `31.4 → 16.0 MB`，增量 **−16.32 MB**、最大單步鋸齒 **0.49 MB**（門檻 <4／<2 MB）。
+- **Z04 GPU 物件**：frame 188 → 640，`create*` 全部計數**不變**（開機共 buffer 17、texture 16、sampler 2、
+  bindGroup 12、renderPipeline 17、computePipeline 3、shaderModule 33）。
+- **R03 退步檢查**：135 幀 `min = max = 18`，逐 pass `shadow 3 / depthPre 3 / sky 1 / scene 4 / bloom 5 / distort 1 / composite 1`。
+
+同一份測試連續跑兩次（`--full` 119/119 兩次）數字穩定：checksum 會隨當下世界浮動，
+G02／G03／G06／R09／Z04 的比例與計數每次都在同一位數。
+
+### 4.2 M3 踩到的坑與設計要點（值得寫進最終報告）
+
+1. **MSAA 深度解析出來是空的**：原以為把 `resolveTarget` 指到一張 `depth32float` 就能讓扭曲 pass
+   `textureLoad` 場景深度。實測兩幀**逐像素完全相同**，探針把 `z` 寫進顏色通道後顯示讀到的永远是
+   清除值 1.0（於是每個像素都走 `z >= 0.9999` 提前返回）。做法改成**另外畫一張深度**
+   （pass 4b depth prepass，`vsPartsCam`/`vsRockCam` 與色彩 pass 用同一套噪聲位移），
+   扭曲讀這張，R09 才量到位移。多花 3 個 draw call（14 → 18），仍在 30 的預算內。
+2. **binding 12 要同時可見於三個 stage**：實例讀場在 VERTEX、扭曲讀場在 FRAGMENT、compute 寫場。
+   所以 bind group layout 只有一份，所有變體（shadow / write / read / bloom / distort / composite
+   與兩個 compute 組）都由 `gpu.makeBG()` 產生，16 個 slot 不會各寫一份走樣。
+3. **岩塊／雲海被誤點亮**：它們的世界座標也落在場內，`emis` 一旦由場決定就整片發光。
+   改成 `sel` 由 CPU 編進 `misc.w`，`emis <= 0` 一律退回 CPU 值。
+4. **熱源會被自己的擴散拉平**：只有擴散時，餵熱的格子本身也一路往四鄰散掉，熱區撑不起來。
+   加 `HEAT_FORCE`（`cellTemp > AMB` 的格子每步被推回 CPU 溫度，當成邊界條件而不是初始條件），
+   場才變成「機器亮、往外單調衰減」的樣子（G02 的單調性就是這個結構量出來的）。
+5. **G03 的兩個方向同時卡門檻**：擴散太強 → 隔壁把斷流的管填回去（衰減不足 50%）；
+   注入太弱 → 穩定亮度太低、比值雜訊大。`FLUID_DIFF 0.045` + `INJECT 0.10` + `DECAY 0.020`
+   兩側都留出餘裕（−54.4% 與 98.7%）。
+6. **`measureUserAgentSpecificMemory()` 在 `file://` 拿不到**（需要 cross-origin isolated），
+   Z03 改用 `performance.memory.usedJSHeapSize` + 無頭 Chrome 的 `--enable-precise-memory-info`。
+7. **扭曲增益的單位**：一開始把梯度直接加在 uv 上 → 遠處表面晃動比近處大很多。
+   改成「梯度（glow/m）× 增益 = 畫素」再除以該深度的畫素大小，遠近晃幅一致。
+   另外梯度要在**格中心之間插值**（`glowAt`），否則梯度只在 voxel 邊界非零，熱機上方會看到方塊。
+8. **field 的 4 個 pass 一定要偶數次搬移**：讀 A 寫 B、讀 B 寫 A，結果才會永遠留在 `fieldA`；
+   加第三個 substep（奇數）就會讓渲染端讀到上上幀的緩衝，管線亮度看起來慢一帧。
+
+### 4.3 M3 尚未做／取捨（老實寫）
+
+- **流體場是亮度場不是體積流液**：沒有壓力、沒有方向，upwind 用鄰域最大值近似；
+  流量的真相仍在 CPU（`cellFlow`），場只負責「哪裡亮、多亮」。
+- **熱場不回餵遊戲**：機器過熱／停機仍由 CPU 的 `cellTemp` 決定，場的擴散不影響判定。
+- **熱浪只有一個通道**（熱 → 位移），沒有折射率與色散；低溫區完全不移動，這是 R09 要的 behavior。
+- **只有 3 種零件讀場**（`PIPE_FLUID`／`COIL`／`MOUTH`）；要更多零件發光只要在 `FIELD_SEL` 加一項。
+- **場分辨率 = 邏輯格**（8192 voxel）：熱浪因此是 1 m 尺度的低頻扭曲，沒有更細的湍流噪聲。
+- Z05–Z07、R15、HUD 與關卡介面仍未接（M4–M6）。
+
+### 4.4 下一步（M4 倒帶與藍圖）
+
+1. 倒帶：按住 Z 以 4× 速度回放（關鍵影格每 30 tick + 命令重播），`W01–W08`。
+2. 藍圖：框選 → 複製／旋轉／貼上，`W09–W11`；貼上要走 `pushCommand`（M1 已綁）。
+3. 渲染端要能在「回放中」保持畫面合理（場的邊界條件跟著回放走，`upload()` 每 tick 一次即可）。
+4. 驗收：`node tests/logic.js` 加 W 組、`--full` 補 R14（回放期間不得出現 GPU 錯誤／不破圖）。
+
+## 5. 接手必讀
+
+- **場只是裝飾**：只有 `src/field.js` 碰 GPU，遊戲數值一律留在 CPU。要讓更多零件讀場，
+  只要在 `render.js` 的 `FIELD_SEL` 加一項（`sel` 1 = 流體、2 = 熱），shader 不用改。
+- **一幀要搬偶數次**（A→B、B→A、A→B、B→A）：`fieldA` 永遠是「本幀結果」，渲染端才只需要一份
+  讀場 bind group。多加一個 substep（變成奇數）會讓畫面讀到上一步的場。
+- **扭曲讀的深度不是 MSAA 那張**，是 pass 4b 另外畫的 `depth32float`（`gpu.depthResView`）；
+  MSAA 深度的 `resolveTarget` 在這台機台上讀起來是清除值，害 R09 一度兩幀完全相同。
+- 計數器是**包膜**出來的（`device.counters`、`device.mapCalls/mapCallsAll` + `mapCounting` 閘門）：
+  新增任何 GPU 物件或讀回都會被 Z04/G04 抓到，不要繞過去自己開一條不計數的路。
+- 場的量測走 `__aether.field`：`live(0)` 把場移出幀迴圈、`reset([[cell, °C]])` 設邊界、
+  `run(n)`/`step(n)` 自己推進、`values([voxel…])` 讀回四個通道。正式路徑的視窗用 `mapStart()/mapStop()`。
 - **不動點迭代**是物流的核心（計畫 §6.2）：`目標 = min(dist + v, cap)`，pass 只收緊 cap；
   寫成 `dist += v` 會讓物品一個 tick 跑 P 倍距離（F04）。
 - `cellProg` 一個 Float32 複用：機器 = **整數 tick 計數（可為負 = 待排出的成品數）**、

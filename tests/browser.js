@@ -128,8 +128,8 @@ async function run(add, opts) {
     const dc = JSON.parse(await js('JSON.stringify({min:__aether.debug.gpu.draws.min,'
       + 'max:__aether.debug.gpu.draws.max,frames:__aether.debug.gpu.draws.frames,'
       + 'byPass:__aether.debug.gpu.draws.byPass})'));
-    const want = { shadow: 3, sky: 1, bloomBright: 1, bloomDownH: 1, bloomDownV: 1,
-      bloomUpH: 1, bloomUpV: 1, composite: 1 };
+    const want = { shadow: 3, depthPre: 3, sky: 1, bloomBright: 1, bloomDownH: 1, bloomDownV: 1,
+      bloomUpH: 1, bloomUpV: 1, distort: 1, composite: 1 };
     let badPass = [];
     for (const k in want) if ((dc.byPass[k] || 0) / dc.frames !== want[k]) badPass.push(k);
     add('R03 every frame stays inside the 30 draw call budget',

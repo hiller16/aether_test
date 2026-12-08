@@ -200,7 +200,8 @@ aether/
 | 場景深度 MSAA 4× | depth24plus 1920×1200×4 | 18,432,000 |
 | HDR resolve + distort | rgba16float ×2 | 36,864,000 |
 | bloom 鏈 | rgba16float 480×300 ×2 + 240×150 ×2 | 2,211,840 |
-| 流體/熱場 | storage Float32 8192×4 ×2 | 262,144 |
+| 場（fluid/heat 雙緩衝） | storage Float32 8192×4 ×2 | 262,144 |
+| 深度 prepass | depth32float 1920×1200 | 9,216,000 |
 | 實例緩衝 | 對齊上表 render 群 + 30% 餘量 | 1,966,080 |
 | 網格頂點/索引 | 全部程序化生成 | 約 1,500,000 |
 | 噪聲紋理 | r8unorm 256² + 128² + 法線 128² | 163,840 |
@@ -356,16 +357,25 @@ AMB = 20 °C，且 T 永遠不低於 AMB
 ### 7.4 GPU 場模擬（純視覺，不讀回）
 
 - 3D 場與邏輯格同分辨率：`8192` 個 visual voxel，兩張 storage buffer ping-pong（`fieldA/fieldB`），
-  每 voxel 4 個 float：`fluidRender`、`heatRender`、`prevFluid`、`prevHeat`。
+  每 voxel 4 個 float：`fluidRender`、`heatRender`、`prevFluid`、`radiance`（熱膨脹一格後的值，
+  發光與熱浪扭曲都讀它；原本的 `prevHeat` 由 `radiance` 接手，因為實作發現扭曲需要的是「鄰近最热」
+  而不是「上一步的值」）。
 - 每個 tick 一次 `writeBuffer(simUpload)`：每格 `(cellFluid, cellTemp, cellFlow)` 共 98,304 B。
 - compute pass：
-  1. `fluidStep`：淺水式擴散 + 沿 `flow` 符號的 upwind 平流，2 個 substep（2 次 dispatch）。
-  2. `heatStep`：26-鄰域拉普拉斯擴散 + 指數衰減，機器格以 `cellTemp` 為邊界條件。
-  3. `emit`：把場值整理成渲染用強度（流體發光、熱輻射）。
-- **競爭條件**：read-from-A / write-to-B 完全分離（ping-pong），同一 pass 內不讀自己寫的 voxel；
-  `emit` 需要讀寫同一張 buffer 的別的分量，所以獨立成第三個 pass，並在 workgroup 內用
-  `workgroupBarrier` 之後才寫（同地址讀寫只在明確順序下發生）。
-- 渲染管線（fragment）以 storage buffer 直接讀場值：由深度還原的世界座標算 voxel index。
+  1. `fluidStep` ×2（兩個 substep 各一個 pass）：6 鄰域擴散 + 順流方向的上風取樣，
+     `cellFlow` 是邊界（餵得到的管才亮），衰減讓斷流的管暗下去（G03）。
+  2. `heatStep`：6 鄰域拉普拉斯擴散 + 向 `AMB` 衰減，機器格以 `cellTemp` 為邊界條件。
+  3. `emit`：整理成渲染分量（含一格膨脹的 `radiance`）並把上一步流體值放進 `prevFluid`。
+- **擴散用 6 鄰域而不是 26 鄰域**：26 鄰域在 10 步內把熱摊開到 σ² ≈ 1.7，G02 的「4 格遠 < 0.01×源」
+  只剩一點餘裕；6 鄰域 + 小係數（`heatDiff = 0.45`）同時滿足 G02 兩側並留出餘裕（實測鄰格 0.201×＝
+  下限的 2 倍、4 格 5.9e-4×＝上限的 1/17）。0.15 讓鄰格只剩 0.12×，太貼下限；0.45 是用 CPU 上把同一
+  段迭代跑 10 步掃出來的（`HEAT_DECAY 0.010` 不變）。
+- **競爭條件**：read-from-A / write-to-B 完全分離（ping-pong），一次 dispatch 不會讀到自己剛寫的
+  voxel，所以結果與 workgroup 尺寸無關（G06）。一幀做四次搬移（偶數）→ 結果一定落在 `fieldA`，
+  渲染端只需要一份讀場 bind group。
+- 渲染端讀場：建築零件在 **vertex** stage 由實例世界座標算 voxel index（`misc.w` 編成
+  `palette + 1 + 16·sel`，`sel` 0 = CPU 值、1 = 流體、2 = 熱），熱浪扭曲在 **fragment** stage
+  由深度還原世界座標後沿射線取樣。
 - 正式路徑上**不做任何 `mapAsync` 讀回**（G04 用計數器斷言）；只有 GPU timestamp 的讀回與
   測試專用的場讀回例外。
 
@@ -378,9 +388,10 @@ AMB = 20 °C，且 T 永遠不低於 AMB
 | 1 | shadow | render | depth24plus 2048×2048 | 3 | 建築零件、地形岩塊、物品（depth-only，無色彩附件） |
 | 2 | sky | render | HDR MSAA 4× rgba16float | 1 | 全螢幕程序化天空（噪聲星雲 + 太陽盤 + 雲海漸層） |
 | 3 | scene | render | HDR MSAA 4× + depth24plus 4× | 6 | 地形岩塊、建築零件、物品、雲海、預覽幽靈、粒子 |
-| 4 | resolve | implicit | HDR + depth 單取樣 | 0 | `resolveTarget`，不是 draw call |
-| 5 | fluidStep | compute | fieldA ⇄ fieldB | 0 | 淺水擴散 + upwind 平流（2 substep） |
-| 6 | heatStep | compute | fieldA ⇄ fieldB | 0 | 26 鄰域拉普拉斯擴散 + 衰減 |
+| 4 | resolve | implicit | HDR + depth 單取樣 | 0 | `resolveTarget`，不是 draw call；深度改由 4b 提供（見下） |
+| 4b | depthPre | render | depth32float 1920×1200 | 3 | 熱浪扭曲要一張可取樣的深度：本機把 MSAA 深度解析成單取樣後讀到的是空值，所以岩塊、建築、物品再畫一次（depth-only） |
+| 5 | fluidStep | compute | fieldA ⇄ fieldB | 0 | 6 鄰域擴散 + upwind 平流（2 substep = 2 dispatch） |
+| 6 | heatStep | compute | fieldA ⇄ fieldB | 0 | 6 鄰域拉普拉斯擴散 + 向 AMB 衰減（機器格為邊界） |
 | 7 | emit | compute | fieldA | 0 | 流體發光 / 熱輻射的渲染分量整理 |
 | 8 | bloomBright | render | 480×300 rgba16float | 1 | 亮度閾值 + 降取樣 |
 | 9 | bloomDownH | render | 240×150 rgba16float | 1 | 9-tap 水平 |
@@ -389,12 +400,13 @@ AMB = 20 °C，且 T 永遠不低於 AMB
 | 12 | bloomUpV | render | 480×300 rgba16float | 1 | 上樣並加總 |
 | 13 | distort | render | 1920×1200 rgba16float | 1 | 深度還原世界座標 → 讀熱場 → 熱浪扭曲 |
 | 14 | composite | render | canvas format | 1 | ACES tonemap、暗角、底噪、色彩分級 |
-| | TOTAL | | | 17 | 上限 30，留 13 個餘量給後續特效 |
+| | TOTAL | | | 20 | 上限 30，留 10 個餘量給後續特效 |
 
-- 預設 17 個 draw call；關掉粒子 16、再關雲海 15。M6 若加特效（水面反射 +1、選取框 +1）仍 ≤ 22。
-- **M2 實測 14**（R03：135 幀 min = max = 14）：scene pass 4（地形、零件、物品、雲海）＋ shadow 3 ＋
-  sky 1 ＋ bloom 5 ＋ composite 1。其餘 3 個尚未接上：預覽幽靈 +1（滑鼠停在島上時才畫）、
-  熱浪扭曲 pass +1（M3）、粒子 +1（M6）。
+- 預設 20 個 draw call；關掉粒子 19、再關雲海 18。M6 若加特效（水面反射 +1、選取框 +1）仍 ≤ 22。
+- **M3 實測 18**（R03：140 幀 min = max = 18）：shadow 3 + depthPre 3 + sky 1 + scene 4（地形、零件、
+  物品、雲海）＋ bloom 5 + distort 1 + composite 1，另有 4 個 compute pass / 4 次 dispatch
+  （fluidStep 兩個 substep 各一個 pass，再加 heatStep、emit）。
+  其餘 2 個尚未接上：預覽幽靈 +1（滑鼠停在島上時才畫）、粒子 +1（M6）。
 - **instancing 策略**：所有建築零件合成**一張 combined 網格**（單一 vertex buffer，每個零件佔一段），
   實例屬性帶 `partBase`（該零件在網格內的頂點偏移）與 pos/scale/quat，索引緩衝是 0..71 的固定序列
   （最複雜零件 24 三角），因此**所有建築零件共用一個 `drawIndexed`**，`instanceCount` 由 CPU 決定
@@ -584,7 +596,7 @@ AMB = 20 °C，且 T 永遠不低於 AMB
 |---|---|---|---|
 | M1 邏輯核心 | 網格、建築、配方、30 TPS、排隊與連鎖推進、分流/合流、斜坡/高架/垂直、環、流體與熱、狀態雜湊 | A01–A22、W02、Z01、Z02 | `node tests/logic.js`、`node tests/verify.js`、`node tools/hotscan.js` |
 | M2 基本渲染 | 程序化幾何、PBR、陰影貼圖、instancing、軌道攝影機、raycast 放置 + 幽靈模型 | R01–R08、R10–R13、S01–S03 | `node tests/verify.js --full` |
-| M3 GPU 場模擬 | compute 流體/熱、管線發光、熱浪扭曲、bloom | G01–G05、R08、R09、Z03、Z04 | `node tests/verify.js --full` |
+| M3 GPU 場模擬 | compute 流體/熱、管線發光、熱浪扭曲、bloom | G01–G06、R08、R09、Z03、Z04 | `node tests/verify.js --full` |
 | M4 倒帶與藍圖 | 命令記錄、按住 Z 倒帶 30 秒、框選複製/旋轉/貼上 | W01–W11、R14、Z01 | `node tests/logic.js`、`node tests/verify.js --full` |
 | M5 關卡與介面 | 3 關卡、教學、建造欄、儀表板（含 GPU 時間）、進度條、結算、音效 | K01–K07、Z05、Z06 | `node tests/logic.js`、`node tests/verify.js --full` |
 | M6 打磨與效能 | 畫面層次、穩定幀時間、交付體積、最終報告 | P01–P06、S01–S06 | `node tests/perf.js`、`node tools/check.js` |

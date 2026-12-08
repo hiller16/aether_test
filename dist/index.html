@@ -85,6 +85,33 @@ struct VGeom {
 @group(0) @binding(10) var hdrSampler : sampler;
 @group(0) @binding(11) var<storage, read> geom : array<VGeom>;
 
+// The GPU field of src/field.js: one vec4 per logic cell (fluidRender, heatRender, prevFluid,
+// radiance). The bind group always points this slot at the buffer a frame's dispatches leave the
+// data in, so a shader never has to know which half of the ping-pong it is reading. Modules that
+// do not want it declare nothing; the compute module redeclares 12..15 for its own use.
+@group(0) @binding(12) var<storage, read> glowField : array<vec4<f32>>;
+
+// World space is one unit per cell in x, y and z, so a voxel index is the floored position.
+fn glowIndex(p : vec3f) -> u32 {
+  let x = clamp(i32(floor(p.x)), 0, 31);
+  let y = clamp(i32(floor(p.y)), 0, 31);
+  let z = clamp(i32(floor(p.z)), 0, 7);
+  return u32(x) + 32u * (u32(y) + 32u * u32(z));
+}
+
+// What a part actually emits. Instance misc.w packs the palette index with a selector:
+//   sel 0  the CPU factor, which is also the ceiling every other mode is scaled by
+//   sel 1  the fluid field, so a pipe run lights up where the GPU says fluid is
+//   sel 2  the heat field, dilated by one voxel so the glow reaches past the machine
+// sel >= 3 or an emissive ceiling of 0 turns a part off, which is what keeps the terrain, the
+// cloud sea and the placement preview from picking up glow while they pass through the field.
+fn emissiveOf(sel : f32, cpu : f32, p : vec3f) -> f32 {
+  if (cpu <= 0.0 || sel < 0.5 || sel > 2.5) { return cpu; }
+  let v = glowField[glowIndex(p)];
+  if (sel < 1.5) { return cpu * clamp(v.x + max(v.x - v.z, 0.0) * 0.35, 0.0, 1.5); }
+  return cpu * clamp(v.w * 1.15, 0.0, 1.5);
+}
+
 // A geometry vertex. material.x indexes the palette, material.y is an emissive/displacement hint.
 struct VIn {
   @location(0) pos : vec3f,
@@ -298,7 +325,11 @@ fn vsParts(@builtin(vertex_index) vi : u32, inst : Inst) -> Out {
   o.clip = scene.viewProj * vec4f(world, 1.0);
   o.world = world;
   o.normal = normalize(nrm);
-  o.matEm = vec2f(select(v.a.w, inst.misc.w - 1.0, inst.misc.w > 0.5), inst.misc.z);
+  // misc.w is the palette index plus the emissive selector (see common.wgsl: emissiveOf)
+  let w = max(inst.misc.w - 1.0, 0.0);
+  let sel = floor(w / 16.0);
+  o.matEm = vec2f(select(v.a.w, w - sel * 16.0, inst.misc.w > 0.5),
+    emissiveOf(sel, inst.misc.z, inst.posScale.xyz));
   o.fogDepth = length(world - scene.camPosFov.xyz);
   return o;
 }
@@ -317,7 +348,7 @@ fn vsRock(@builtin(vertex_index) vi : u32, inst : Inst) -> Out {
   o.clip = scene.viewProj * vec4f(world, 1.0);
   o.world = world;
   o.normal = normalize(qrot(inst.quat, v.b.xyz) + v.b.xyz * n * 0.35);
-  o.matEm = vec2f(v.a.w, inst.misc.z);
+  o.matEm = vec2f(v.a.w, emissiveOf(floor(inst.misc.w), inst.misc.z, inst.posScale.xyz));
   o.fogDepth = length(world - scene.camPosFov.xyz);
   return o;
 }
@@ -469,6 +500,26 @@ fn vsRock(@builtin(vertex_index) vi : u32, inst : Inst) -> @builtin(position) ve
   let world = qrot(inst.quat, p) + inst.posScale.xyz;
   return scene.sunViewProj * vec4f(world, 1.0);
 }
+
+// The same two entry points from the camera's point of view, for the depth prepass (plan 8,
+// pass 4). The haze pass needs a single sampled depth, which a multisampled attachment cannot
+// hand out, so the geometry is drawn once more into a plain depth32float texture.
+@vertex
+fn vsPartsCam(@builtin(vertex_index) vi : u32, inst : Inst) -> @builtin(position) vec4f {
+  let v = geom[vi + u32(inst.misc.x)];
+  let p = qrot(inst.quat, v.a.xyz * inst.posScale.w) + inst.posScale.xyz;
+  return scene.viewProj * vec4f(p, 1.0);
+}
+
+@vertex
+fn vsRockCam(@builtin(vertex_index) vi : u32, inst : Inst) -> @builtin(position) vec4f {
+  let v = geom[vi + u32(inst.misc.x)];
+  let local = v.a.xyz * inst.posScale.w;
+  let amp = 0.08 + 0.22 * v.b.w;
+  let p = local + v.b.xyz * fbm3(local * 1.3 + inst.posScale.xyz, 2u) * amp;
+  let world = qrot(inst.quat, p) + inst.posScale.xyz;
+  return scene.viewProj * vec4f(world, 1.0);
+}
 `;
 AF.SHADERS["bloom"] = `// Bloom chain (plan section 8, passes 8..12): threshold + downsample, two separable 9-tap
 // blurs, two wider upsample passes. Every pass is a full screen triangle drawn at the size of
@@ -541,6 +592,126 @@ fn fsUpV(in : FsVSOut) -> @location(0) vec4f {
   return vec4f(blur9(vec2f(0.0, 1.0), in.uv, scene.params2.z), 1.0);
 }
 `;
+AF.SHADERS["distort"] = `// Heat haze (plan 8, pass 13): rebuild the world position of the surface behind this pixel from
+// the resolved depth, walk a short way back along the view ray through the heat field, and shift
+// the HDR sample by the transverse gradient of the heat it passed through. Cold pixels therefore
+// keep their exact sample and only the air above a hot machine moves (R09).
+//
+// binding 2 carries the resolved scene depth in this pass (see gpu.bgDistort), which is declared
+// in common.wgsl as shadowMap; binding 12 is the field, binding 9 the HDR scene.
+
+struct FMeta {
+  dims : vec4f,     // x grid x, y grid y, z grid z, w voxel count
+  heat : vec4f,     // x diffusion, y decay toward ambient, z machine boundary force, w ambient C
+  fluid : vec4f,    // x diffusion, y boundary injection, z decay, w upwind inflow
+  flow : vec4f,     // x flow reference, y heat reference, z haze gain, w unused
+  haze : vec4f,     // x haze reach (m), y haze cut, z gradient footprint (m), w unused
+};
+
+// glowField (binding 12) comes from common.wgsl; only the field metadata is declared here.
+@group(0) @binding(15) var<uniform> fm : FMeta;
+
+const HAZE_GXU : u32 = 32u;
+const HAZE_GYU : u32 = 32u;
+const HAZE_PLANE : u32 = 1024u;
+const HAZE_GXI : i32 = 32;
+const HAZE_GYI : i32 = 32;
+const HAZE_GZI : i32 = 8;
+
+// The radiance channel (.w) is the heat dilated by one voxel, so the shimmer reaches past the
+// machine that made it instead of stopping dead at its silhouette. One read, for the cheap test.
+fn glowCell(p : vec3f) -> f32 {
+  let x = clamp(i32(floor(p.x)), 0, HAZE_GXI - 1);
+  let y = clamp(i32(floor(p.y)), 0, HAZE_GYI - 1);
+  let z = clamp(i32(floor(p.z)), 0, HAZE_GZI - 1);
+  return glowField[u32(x) + HAZE_GXU * (u32(y) + HAZE_GYU * u32(z))].w;
+}
+
+// Interpolated between cell centres. Without this the gradient would be zero everywhere except at
+// the voxel borders, and a hot machine would shimmer in squares instead of as a whole.
+fn glowIdx(x : i32, y : i32, z : i32) -> f32 {
+  return glowField[u32(clamp(x, 0, HAZE_GXI - 1))
+    + HAZE_GXU * (u32(clamp(y, 0, HAZE_GYI - 1)) + HAZE_GYU * u32(clamp(z, 0, HAZE_GZI - 1)))].w;
+}
+
+fn glowAt(p : vec3f) -> f32 {
+  let b = vec3i(floor(p - vec3f(0.5)));
+  let f = p - vec3f(b) - vec3f(0.5);
+  let a = mix(glowIdx(b.x, b.y, b.z), glowIdx(b.x + 1, b.y, b.z), f.x);
+  let bb = mix(glowIdx(b.x, b.y + 1, b.z), glowIdx(b.x + 1, b.y + 1, b.z), f.x);
+  let c = mix(glowIdx(b.x, b.y, b.z + 1), glowIdx(b.x + 1, b.y, b.z + 1), f.x);
+  let d = mix(glowIdx(b.x, b.y + 1, b.z + 1), glowIdx(b.x + 1, b.y + 1, b.z + 1), f.x);
+  return mix(mix(a, bb, f.y), mix(c, d, f.y), f.z);
+}
+
+@vertex
+fn vsHaze(@builtin(vertex_index) vi : u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  return vec4f(p[vi], 0.0, 1.0);
+}
+
+// Haze switched off: the pass still runs (one draw call, plan 8) but copies the frame through.
+@fragment
+fn fsPassthrough(@builtin(position) px : vec4f) -> @location(0) vec4f {
+  let uv = px.xy / vec2f(1920.0, 1200.0);
+  return textureSampleLevel(hdrTex, hdrSampler, uv, 0.0);
+}
+
+@fragment
+fn fsHaze(@builtin(position) px : vec4f) -> @location(0) vec4f {
+  let uv = px.xy / vec2f(1920.0, 1200.0);
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let z = textureLoad(shadowMap, vec2i(i32(px.x), i32(px.y)), 0);
+  if (z >= 0.9999) { return textureSampleLevel(hdrTex, hdrSampler, uv, 0.0); }
+
+  // Non linear depth back to a distance along the ray, then to the world point it shows. The
+  // projection in src/mesh.js is the OpenGL one (z/w spans -1..1), so the inverse is
+  // d = 2fn / ((f + n) - z(f - n)) rather than the WebGPU style formula.
+  let far = scene.camUp.w;
+  let near = scene.camRight.w;
+  let lin = 2.0 * far * near / max((far + near) - z * (far - near), 1e-4);
+  let pFar = scene.invViewProj * vec4f(ndc, 1.0, 1.0);
+  let dir = normalize(pFar.xyz / pFar.w - scene.camPosFov.xyz);
+  let surf = scene.camPosFov.xyz + dir * lin;
+  let reach = max(fm.haze.x, 0.01);
+
+  // Cheap reject for the bulk of the frame: neither end of the walk is anywhere near hot.
+  if (glowCell(surf) <= fm.haze.y && glowCell(surf - dir * reach) <= fm.haze.y) {
+    return textureSampleLevel(hdrTex, hdrSampler, uv, 0.0);
+  }
+
+  // Walk from the surface back toward the camera and collect the transverse heat gradient. The
+  // samples stay behind the surface, so the machine that is hot does not distort itself away.
+  let foot = max(fm.haze.z, 0.05);
+  let rx = normalize(scene.camRight.xyz) * foot;
+  let ru = normalize(scene.camUp.xyz) * foot;
+  var gsx = 0.0;
+  var gsy = 0.0;
+  var wsum = 0.0;
+  for (var i = i32(0); i < 4; i = i + 1) {
+    let q = surf - dir * (reach * f32(i) / 3.0);
+    let w = glowAt(q) - fm.haze.y;
+    if (w <= 0.0) { continue; }
+    gsx = gsx + (glowAt(q + rx) - glowAt(q - rx)) * w;
+    gsy = gsy + (glowAt(q + ru) - glowAt(q - ru)) * w;
+    wsum = wsum + w;
+  }
+  if (wsum <= 0.0) { return textureSampleLevel(hdrTex, hdrSampler, uv, 0.0); }
+
+  // Weighted mean of the glow step across the footprint, then HAZE_GAIN pixels per unit step. The
+  // sway term keeps the shimmer alive; clamping keeps a hard field edge from sliding the frame.
+  let step = vec2f(gsx, -gsy) / max(wsum, 1e-4);
+  let shim = 0.85 + 0.15 * sin(scene.params.x * 3.1 + surf.x * 1.7 + surf.y * 2.3);
+  var shift = fm.flow.z * shim * (0.35 + min(wsum, 1.0));
+  if (abs(step.x) * shift > 18.0) { shift = 18.0 / abs(step.x); }
+  if (abs(step.y) * shift > 18.0) { shift = 18.0 / abs(step.y); }
+  let off = vec2f(step.x / 1920.0, step.y / 1200.0) * shift;
+  let s = textureSampleLevel(hdrTex, hdrSampler, uv + off, 0.0);
+  // The air itself is slightly emissive where it is hottest, which is what makes a reactor read
+  // as hot even before bloom picks the core up.
+  return vec4f(s.rgb + vec3f(1.0, 0.45, 0.22) * min(wsum, 1.0) * 0.03, 1.0);
+}
+`;
 AF.SHADERS["composite"] = `// Final pass: ACES tonemap, vignette, film grain, slight cool grade in the shadows.
 // Full screen triangle; the HDR resolve texture is the only input in M2.
 
@@ -569,6 +740,135 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
   col = toSrgb(col);
   col = mix(col * vec3f(0.96, 0.98, 1.05), col, smoothstep(0.0, 0.55, luminance(col)));
   return vec4f(col, 1.0);
+}
+`;
+AF.SHADERS["field"] = `// GPU field (plan 7.4): two visual fields on the logic grid, advanced by compute.
+//
+// One voxel per logic cell, four floats each:
+//   x fluidRender  0..1 fluid glow of this cell
+//   y heatRender   0..1 normalised heat of this cell ((C - AMB) / (HEAT_REF - AMB))
+//   z prevFluid    the fluid value of the previous step, so a shader can see the front move
+//   w radiance     the heat of the hottest neighbour (written by csEmit), the haze/glow channel
+//
+// Every dispatch reads one buffer and writes the other, so no thread ever reads a voxel it has
+// already written and the result cannot depend on the workgroup size (G06). A frame runs the
+// four dispatches below, which move the data an even number of times, so the finished field
+// always ends up in fieldA and the render side only ever needs one read-only binding.
+
+struct FMeta {
+  dims : vec4f,     // x grid x, y grid y, z grid z, w voxel count
+  heat : vec4f,     // x diffusion, y decay toward ambient, z machine boundary force, w ambient C
+  fluid : vec4f,    // x diffusion, y boundary injection, z decay, w upwind inflow
+  flow : vec4f,     // x flow reference (u/s), y heat reference (C), z haze gain, w unused
+  haze : vec4f,     // x haze reach (m), y haze cut, z haze gradient footprint (m), w unused
+};
+
+// The field bindings live at 12/13/14 and the metadata at 15; 0..11 are the render
+// bindings declared in common.wgsl and are not used here.
+@group(0) @binding(12) var<storage, read> fieldSrc : array<vec4<f32>>;
+@group(0) @binding(13) var<storage, read_write> fieldDst : array<vec4<f32>>;
+@group(0) @binding(14) var<storage, read> simUp : array<f32>;
+@group(0) @binding(15) var<uniform> fm : FMeta;
+
+// Workgroup size is a constant so the test can rebuild the pipelines at 8, 16 and 64 (G06).
+const WORKGROUP : u32 = 8u;
+const GRID_XU : u32 = 32u;
+const GRID_YU : u32 = 32u;
+const PLANE : u32 = 1024u;          // GRID_X * GRID_Y
+const PLANEI : i32 = 1024;          // the same stride for the signed neighbour walk
+const GRID_XI : i32 = 32;
+const GRID_YI : i32 = 32;
+const GRID_ZI : i32 = 8;
+
+// One component of a voxel picked by index, so a single neighbour walk serves both fields
+// (0 = fluid, 1 = heat).
+fn chan(v : vec4f, s : u32) -> f32 { return select(v.y, v.x, s == 0u); }
+
+// Average of the face neighbours that exist. Cells outside the grid are simply not counted, so
+// the island edge does not bleed negative space into the field.
+fn nbAvg(s : u32, i : i32, x : i32, y : i32, z : i32) -> f32 {
+  var sum = 0.0;
+  var num = 0.0;
+  if (x > 0) { sum = sum + chan(fieldSrc[u32(i - 1)], s); num = num + 1.0; }
+  if (x < GRID_XI - 1) { sum = sum + chan(fieldSrc[u32(i + 1)], s); num = num + 1.0; }
+  if (y > 0) { sum = sum + chan(fieldSrc[u32(i - GRID_XI)], s); num = num + 1.0; }
+  if (y < GRID_YI - 1) { sum = sum + chan(fieldSrc[u32(i + GRID_XI)], s); num = num + 1.0; }
+  if (z > 0) { sum = sum + chan(fieldSrc[u32(i - PLANEI)], s); num = num + 1.0; }
+  if (z < GRID_ZI - 1) { sum = sum + chan(fieldSrc[u32(i + PLANEI)], s); num = num + 1.0; }
+  return sum / max(num, 1.0);
+}
+
+// The largest face neighbour: the upwind side of a pipe run, since the CPU only uploads the
+// magnitude of a flow, never its direction.
+fn nbMax(s : u32, i : i32, x : i32, y : i32, z : i32) -> f32 {
+  var m = 0.0;
+  if (x > 0) { m = max(m, chan(fieldSrc[u32(i - 1)], s)); }
+  if (x < GRID_XI - 1) { m = max(m, chan(fieldSrc[u32(i + 1)], s)); }
+  if (y > 0) { m = max(m, chan(fieldSrc[u32(i - GRID_XI)], s)); }
+  if (y < GRID_YI - 1) { m = max(m, chan(fieldSrc[u32(i + GRID_XI)], s)); }
+  if (z > 0) { m = max(m, chan(fieldSrc[u32(i - PLANEI)], s)); }
+  if (z < GRID_ZI - 1) { m = max(m, chan(fieldSrc[u32(i + PLANEI)], s)); }
+  return m;
+}
+
+fn coord(i : u32) -> vec3i {
+  return vec3i(i32(i % GRID_XU), i32((i / GRID_XU) % GRID_YU), i32(i / PLANE));
+}
+
+// pass 5 (twice per frame): fluid glow. Diffusion and upwind inflow move it along the run, the
+// per tick cellFlow is the boundary that keeps a fed pipe lit, and decay is what kills a pipe
+// whose flow stopped (G03).
+@compute @workgroup_size(WORKGROUP)
+fn csFluid(@builtin(global_invocation_id) gid : vec3u) {
+  let i = gid.x;
+  if (i >= u32(fm.dims.w)) { return; }
+  let p = fieldSrc[i];
+  let c = coord(i);
+  var f = p.x;
+  // A cell with no flow neither carries fluid in nor out, so the upwind term is scaled by its own
+  // drive. Without that gate a stopped pipe is refilled by the lit neighbour behind it and never
+  // fades, which is exactly what G03 asks it to do.
+  let drive = min(simUp[i * 3u + 2u] / fm.flow.x, 1.0);
+  f = f + fm.fluid.x * (nbAvg(0u, i32(i), c.x, c.y, c.z) - f);
+  f = f + fm.fluid.w * drive * max(0.0, nbMax(0u, i32(i), c.x, c.y, c.z) - f);
+  f = f + fm.fluid.y * (drive - f);
+  f = f * (1.0 - fm.fluid.z);
+  fieldDst[i] = vec4f(clamp(f, 0.0, 1.0), p.y, p.x, p.w);
+}
+
+// pass 6: heat. A machine cell is a boundary condition (its CPU temperature), everything else
+// diffuses and slides back toward ambient. With the numbers in field.js ten steps reach about
+// a third of the source one cell away and nothing measurable four cells away (G02).
+@compute @workgroup_size(WORKGROUP)
+fn csHeat(@builtin(global_invocation_id) gid : vec3u) {
+  let i = gid.x;
+  if (i >= u32(fm.dims.w)) { return; }
+  let p = fieldSrc[i];
+  let c = coord(i);
+  var h = p.y;
+  h = h + fm.heat.x * (nbAvg(1u, i32(i), c.x, c.y, c.z) - h);
+  h = h - fm.heat.y * h;
+  let cpu = simUp[i * 3u + 1u];
+  if (cpu > fm.heat.w) {
+    let want = (cpu - fm.heat.w) / max(fm.flow.y - fm.heat.w, 1.0);
+    h = h + fm.heat.z * (min(want, 1.2) - h);
+  }
+  fieldDst[i] = vec4f(p.x, clamp(h, 0.0, 1.2), p.z, p.w);
+}
+
+// pass 7: put the two channels into the shape the renderer wants. The glow channel is the heat
+// dilated by one voxel, so a hot machine lights the air around it and the haze pass has a soft
+// edge to displace with; a dead band keeps an idle pipe run from shimmering.
+@compute @workgroup_size(WORKGROUP)
+fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
+  let i = gid.x;
+  if (i >= u32(fm.dims.w)) { return; }
+  let p = fieldSrc[i];
+  let c = coord(i);
+  let glow = max(p.y, nbMax(1u, i32(i), c.x, c.y, c.z));
+  var f = p.x;
+  if (f < 0.02) { f = 0.0; }
+  fieldDst[i] = vec4f(f, p.y, p.z, clamp(glow, 0.0, 1.2));
 }
 `;
 /* ---- src/ns.js ---- */
@@ -2722,6 +3022,38 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
     ]
   };
 
+  // Counters that prove the two zero-allocation acceptance items without a profiler:
+  //   Z04  no GPU object is created after the world is warm (create* counts must stop),
+  //   G04  nothing is mapped back on the simulation path (mapAsync stays at zero while counting).
+  // They wrap the device itself, so a call the frame loop forgets cannot slip past unnoticed.
+  function wrapDevice(device) {
+    const c = { buffer: 0, texture: 0, sampler: 0, bindGroup: 0, renderPipeline: 0,
+      computePipeline: 0, shaderModule: 0 };
+    const wrap = (name, key) => {
+      const orig = device[name].bind(device);
+      device[name] = function (desc) { c[key]++; return orig(desc); };
+    };
+    wrap('createBuffer', 'buffer');
+    wrap('createTexture', 'texture');
+    wrap('createSampler', 'sampler');
+    wrap('createBindGroup', 'bindGroup');
+    wrap('createRenderPipeline', 'renderPipeline');
+    wrap('createComputePipeline', 'computePipeline');
+    wrap('createShaderModule', 'shaderModule');
+    device.counters = c;
+    // mapAsync lives on GPUBuffer (the current spec), so the counter has to wrap it here rather
+    // than at the queue. Nothing in the shipped frame loop maps anything, so a non zero count
+    // means somebody added a read back to the production path.
+    device.mapCalls = 0;              // only while mapCounting is on (the acceptance window)
+    device.mapCallsAll = 0;           // every call, including the test hooks
+    device.mapCounting = 0;
+    device.mapAsyncWrap = function (buffer, offset, size) {
+      device.mapCallsAll++;
+      if (device.mapCounting) device.mapCalls++;
+      return buffer.mapAsync(GPUMapMode.READ, offset, size);
+    };
+  }
+
   async function create(canvas) {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('no WebGPU adapter');
@@ -2732,6 +3064,7 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
         maxVertexAttributes: 8
       }
     });
+    wrapDevice(device);
     const ctx = canvas.getContext('webgpu');
     const format = navigator.gpu.getPreferredCanvasFormat();
     ctx.configure({ device: device, format: format, alphaMode: 'opaque' });
@@ -2742,9 +3075,11 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
     return gpu;
   }
 
-  // assets: { geom, index, textures: [{name,size,data,rg}], perm: Uint32Array(128), mats: MATERIALS }
+  // assets: { geom, index, textures: [{name,size,data,rg}], perm: Uint32Array(128), mats: MATERIALS,
+  //          simUpload: the SoA per tick upload buffer }
   function init(gpu, assets) {
     const device = gpu.device, q = device.queue;
+    gpu.simUpload = assets.simUpload;          // field.js reads and writes this one array
     const geomSize = assets.geom.byteLength;
     gpu.geomBuf = device.createBuffer({ size: geomSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     q.writeBuffer(gpu.geomBuf, 0, assets.geom);
@@ -2825,6 +3160,22 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
     gpu.bloomW = 480; gpu.bloomH = 300; gpu.smallW = 240; gpu.smallH = 150;
     blt('bl0', 480, 300); blt('bl1', 480, 300); blt('bs0', 240, 150); blt('bs1', 240, 150);
 
+    // The depth prepass (plan 8, pass 4) writes this single sampled texture, which the heat haze
+    // pass reads to rebuild a world position. A multisampled depth cannot be resolved and read on
+    // every backend (the resolve came out empty on this one), so the haze gets its own copy.
+    gpu.depthRes = device.createTexture({
+      size: [W, H], format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    gpu.depthResView = gpu.depthRes.createView();
+
+    // Heat haze target (plan 8, pass 13). The composite reads this instead of the HDR resolve.
+    gpu.dist = device.createTexture({
+      size: [W, H], format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    gpu.distView = gpu.dist.createView();
+
     const bgLayout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
@@ -2839,36 +3190,32 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
         { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 10, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }
+        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        // The GPU field: 12 is what the renderers read (always bufA, see src/field.js), 13 is the
+        // write side of one compute dispatch, 14 the per tick upload and 15 the field constants.
+        { binding: 12, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 14, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 15, visibility: GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }
       ]
     });
-    gpu.bindGroup = device.createBindGroup({
-      layout: bgLayout,
-      entries: [
-        { binding: 0, resource: { buffer: gpu.uboScene } },
-        { binding: 1, resource: { buffer: gpu.uboMats } },
-        { binding: 2, resource: gpu.shadowView },
-        { binding: 3, resource: gpu.shadowSampler },
-        { binding: 4, resource: gpu.tex.rockNoise.createView() },
-        { binding: 5, resource: gpu.tex.detailNoise.createView() },
-        { binding: 6, resource: gpu.tex.cloudNoise.createView() },
-        { binding: 7, resource: gpu.sampler },
-        { binding: 8, resource: { buffer: gpu.uboPerm } },
-        { binding: 9, resource: gpu.hdrView },
-        { binding: 10, resource: gpu.sampler },
-        { binding: 11, resource: { buffer: gpu.geomBuf } }
-      ]
-    });
-    // A pass may not sample a texture it is also writing. The shared bind group therefore gets two
-    // small variants: one with a dummy in the shadow slot (used by the shadow pass) and one with a
-    // dummy in the HDR slot (used by the passes that resolve into hdr).
     gpu.dummyDepth = device.createTexture({
       size: [4, 4], format: 'depth24plus', usage: GPUTextureUsage.TEXTURE_BINDING
     });
     gpu.dummyHdr = device.createTexture({
       size: [4, 4], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING
     });
-    const variant = (shadowSlot, hdrSlot, bloomSlot) => device.createBindGroup({
+    gpu.dummyDepthView = gpu.dummyDepth.createView();
+    gpu.dummyHdrView = gpu.dummyHdr.createView();
+
+    // A render pass may not bind the field read only in slot 12 and read write in slot 13 at the
+    // same time, so the write slot of every render bind group points at this 16 byte scratch.
+    gpu.fieldDummy = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
+    // One helper builds every bind group of the program, the render passes and the compute passes
+    // alike, so the 16 slots can never drift apart. A pass may not sample what it writes, which is
+    // what the dummy slots are for: the shadow pass gets a dummy depth view, the passes that
+    // resolve into hdr get a dummy hdr view.
+    gpu.makeBG = (shadowSlot, hdrSlot, bloomSlot, fieldRO, fieldRW, upBuf, metaBuf) => device.createBindGroup({
       layout: bgLayout,
       entries: [
         { binding: 0, resource: { buffer: gpu.uboScene } },
@@ -2882,26 +3229,37 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
         { binding: 8, resource: { buffer: gpu.uboPerm } },
         { binding: 9, resource: hdrSlot },
         { binding: 10, resource: gpu.sampler },
-        { binding: 11, resource: { buffer: gpu.geomBuf } }
+        { binding: 11, resource: { buffer: gpu.geomBuf } },
+        { binding: 12, resource: { buffer: fieldRO || gpu.field.bufA } },
+        { binding: 13, resource: { buffer: fieldRW || gpu.fieldDummy } },
+        { binding: 14, resource: { buffer: upBuf || gpu.field.upBuf } },
+        { binding: 15, resource: { buffer: metaBuf || gpu.field.metaBuf } }
       ]
     });
-    gpu.bgShadow = variant(gpu.dummyDepth.createView(), gpu.dummyHdr.createView());
-    gpu.bgWrite = variant(gpu.shadowView, gpu.dummyHdr.createView());
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bgLayout] });
+    gpu.pipelineLayout = pipelineLayout;
+    gpu.field = AF.FIELD.create(gpu);        // src/field.js: field buffers, compute pipelines
+    const variant = gpu.makeBG;
+    gpu.bgShadow = variant(gpu.dummyDepthView, gpu.dummyHdrView);
+    gpu.bgWrite = variant(gpu.shadowView, gpu.dummyHdrView);
     gpu.bgRead = variant(gpu.shadowView, gpu.hdrView);
     // One bind group per bloom source: binding 9 is the sampled texture, and the composite gets
     // the finished bloom in binding 6 next to the HDR scene in binding 9.
-    gpu.bgBloom0 = variant(gpu.dummyDepth.createView(), gpu.bl0View);
-    gpu.bgBloom1 = variant(gpu.dummyDepth.createView(), gpu.bl1View);
-    gpu.bgBloomS0 = variant(gpu.dummyDepth.createView(), gpu.bs0View);
-    gpu.bgBloomS1 = variant(gpu.dummyDepth.createView(), gpu.bs1View);
-    gpu.bgComposite = variant(gpu.dummyDepth.createView(), gpu.hdrView, gpu.bl0View);
+    gpu.bgBloom0 = variant(gpu.dummyDepthView, gpu.bl0View);
+    gpu.bgBloom1 = variant(gpu.dummyDepthView, gpu.bl1View);
+    gpu.bgBloomS0 = variant(gpu.dummyDepthView, gpu.bs0View);
+    gpu.bgBloomS1 = variant(gpu.dummyDepthView, gpu.bs1View);
+    gpu.bgComposite = variant(gpu.dummyDepthView, gpu.hdrView, gpu.bl0View);
+    // The haze samples the resolved depth in slot 2 and the HDR scene in slot 9; the composite
+    // then reads the hazed frame instead of the raw one.
+    gpu.bgDistort = variant(gpu.depthResView, gpu.hdrView);
+    gpu.bgCompositeDist = variant(gpu.dummyDepthView, gpu.distView, gpu.bl0View);
     gpu.bgLayout = bgLayout;
-
-    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bgLayout] });
-    gpu.pipelineLayout = pipelineLayout;
 
     const depthState = { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' };
     const depthReadOnly = { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' };
+    // The depth prepass target is single sampled 32 bit float, so the haze pass can read it back.
+    const depthPre = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' };
     const blendAlpha = {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
       alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }
@@ -2928,6 +3286,8 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
     gpu.pipes = {
       shadowParts: mk('shadow', 'vsParts', null, null, depthState, false),
       shadowRock: mk('shadow', 'vsRock', null, null, depthState, false),
+      depthParts: mk('shadow', 'vsPartsCam', null, null, depthPre, false),
+      depthRock: mk('shadow', 'vsRockCam', null, null, depthPre, false),
       opaque: mk('pbr', 'vsParts', 'fsPbr', [HDR], depthState, true),
       rock: mk('pbr', 'vsRock', 'fsPbr', [HDR], depthState, true),
       cloud: mk('pbr', 'vsCloud', 'fsCloud', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
@@ -2938,6 +3298,8 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
       bloomDownV: mk('bloom', 'vsFs', 'fsDownV', [HALF], undefined, false, false),
       bloomUpH: mk('bloom', 'vsFs', 'fsUpH', [HALF], undefined, false, false),
       bloomUpV: mk('bloom', 'vsFs', 'fsUpV', [HALF], undefined, false, false),
+      haze: mk('distort', 'vsHaze', 'fsHaze', [{ format: 'rgba16float' }], undefined, false, false),
+      hazeOff: mk('distort', 'vsHaze', 'fsPassthrough', [{ format: 'rgba16float' }], undefined, false, false),
       composite: mk('composite', 'vsComposite', 'fsComposite', [{ format: gpu.format }], undefined, false, false)
     };
 
@@ -2949,6 +3311,12 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
     gpu.descSky = {
       label: 'sky',
       colorAttachments: [{ view: gpu.hdrMsView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }]
+    };
+    // Depth prepass (plan 8, pass 4). The haze pass needs one sampled depth value per pixel and a
+    // multisampled attachment cannot hand one out, so the geometry is drawn once more in here.
+    gpu.descDepthPre = {
+      label: 'depthPre', colorAttachments: [],
+      depthStencilAttachment: { view: gpu.depthResView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' }
     };
     gpu.descScene = {
       label: 'scene',
@@ -2966,6 +3334,7 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
     gpu.descBloom1 = pass('bloomUpH', gpu.bl1View);
     gpu.descSmall0 = pass('bloomDownH', gpu.bs0View);
     gpu.descSmall1 = pass('bloomDownV', gpu.bs1View);
+    gpu.descDistort = pass('haze', gpu.distView);
     return gpu;
   }
 
@@ -2994,6 +3363,418 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
   };
   AF.GPU = GPU;
   if (typeof module !== 'undefined' && module.exports) module.exports = GPU;
+})();
+
+/* ---- src/field.js ---- */
+(function () {
+  'use strict';
+  // GPU field (plan 7.4): the fluid and heat fields that make the pipe runs glow and the air
+  // above a hot machine shimmer. Everything is allocated here at boot; the frame loop only runs
+  // dispatches and one writeBuffer per tick.
+  //
+  // The field is decoration. Game numbers stay on the CPU, so nothing on the simulation path
+  // ever maps a field buffer back (G04 asserts the counter is zero); only test hooks read back.
+  //
+  // A frame runs four dispatches over 3 compute passes (plan 8, passes 5..7). Each dispatch
+  // reads one buffer and writes the other, so the finished data lands back in bufA every frame
+  // and the render bind groups only ever have to point at bufA.
+  const AF = globalThis.AF, L = AF.LAYOUT, D = AF.DEFS;
+  const NC = L.NC, VF = 4;                       // one voxel per logic cell, four floats
+  const FLOATS = NC * VF;                        // 32,768 float
+  const BYTES = FLOATS * 4;                      // 131,072 B per buffer, 262,144 B for both
+  const UPL_FLOATS = L.SIM_UPLOAD_FLOATS;        // 24,576 float = 98,304 B per tick
+  const UPL_BYTES = UPL_FLOATS * 4;
+
+  // Field coefficients (docs/plans/02-m3-gpu-field.md). heatDiff is picked with a CPU copy of the
+  // iteration (_scratch/coef.js, retired): after ten steps the neighbour has to sit clearly above
+  // 0.1x the source while four cells away is below 0.01x (G02). 0.15 only made 0.12x, so the
+  // diffusion is 0.45, which gives 0.198x and 5.7e-4x: two times the lower bound, seventeen times
+  // under the upper one.
+  const HEAT_DIFF = 0.45, HEAT_DECAY = 0.010, HEAT_FORCE = 0.45;
+  const FLUID_DIFF = 0.045, FLUID_INJECT = 0.10, FLUID_DECAY = 0.020, FLUID_ADV = 0.12;
+  const FLOW_REF = D.EDGE_CAP;                   // 60 u/s caps one pipe edge
+  // One full unit of the heat field is HEAT_NORM degrees above ambient, which is where a running
+  // furnace sits. A machine hotter than that (a reactor cut-out is 85) clamps to 1.2 in csHeat.
+  const HEAT_REF = 60;
+  // Haze: HAZE_GAIN is the number of pixels a gradient of one glow per metre is worth, HAZE_REACH
+  // how far back along the ray the walk goes, HAZE_FOOT how far apart the two gradient reads sit
+  // and HAZE_CUT the glow a voxel needs before it is allowed to bend anything.
+  // 40 pixels smeared the whole island (reviewed on a contact sheet: the frame read as fogged),
+  // 8 keeps the shimmer where the gradient actually is.
+  const HAZE_GAIN = 8.0, HAZE_REACH = 1.6, HAZE_CUT = 0.04, HAZE_FOOT = 0.7;
+  const META = 20;                               // five vec4 slots
+  // The 6 face neighbour index offsets of the logic grid (x + 32 * (y + 32 * z))
+  const NB_OFF = [1, -1, L.GRID_X, -L.GRID_X, D.Z_STRIDE, -D.Z_STRIDE];
+
+  // The metadata the compute shaders read. Kept as one Float32Array so a coefficient can be
+  // retuned from a test without rebuilding anything.
+  function writeMeta(f) {
+    f.gpu.device.queue.writeBuffer(f.metaBuf, 0, f.meta);
+  }
+
+  function create(gpu) {
+    const device = gpu.device;
+    // A MAP_READ buffer may only also be COPY_DST, so the two compute buffers stay pure storage
+    // and a third one is the window the acceptance probes copy fieldA into and read back.
+    const sb = (size) => device.createBuffer({
+      size: size,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    });
+    const f = {
+      gpu: gpu,
+      bufA: sb(BYTES), bufB: sb(BYTES),
+      rdBuf: device.createBuffer({ size: BYTES, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
+      upBuf: sb(UPL_BYTES),
+      metaBuf: device.createBuffer({
+        size: META * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      }),
+      up: gpu.simUpload,                         // the SoA array from src/layout.js
+      zero: new Float32Array(FLOATS),            // read-back scratch, allocated once
+      stall: new Uint8Array(NC),                 // test mask: force the uploaded flow to 0
+      meta: new Float32Array(META),
+      workgroup: 8, groups: NC / 8,
+      wgSizes: [8, 16, 64],
+      passes: 0, dispatches: 0, steps: 0, uploads: 0, uploadBytes: 0,
+      frames: 0, framePasses: 0, frameDispatches: 0,
+      minPasses: 0, maxPasses: 0, minDispatches: 0, maxDispatches: 0,
+      mapAsync: 0, checksum: 0, paused: 0,
+      statsFrames: 0, lastChecksum: 0, lastValues: null
+    };
+    // 8192 / 8 == 1024, so every allowed workgroup size divides the grid exactly.
+    const m = f.meta;
+    m[0] = L.GRID_X; m[1] = L.GRID_Y; m[2] = L.GRID_Z; m[3] = NC;
+    m[4] = HEAT_DIFF; m[5] = HEAT_DECAY; m[6] = HEAT_FORCE; m[7] = D.AMB;
+    m[8] = FLUID_DIFF; m[9] = FLUID_INJECT; m[10] = FLUID_DECAY; m[11] = FLUID_ADV;
+    m[12] = FLOW_REF; m[13] = HEAT_REF; m[14] = HAZE_GAIN; m[15] = 0;
+    m[16] = HAZE_REACH; m[17] = HAZE_CUT; m[18] = HAZE_FOOT; m[19] = 0;
+    writeMeta(f);
+    qWrite(gpu, f.upBuf, f.up);
+
+    const mk = (entry) => device.createComputePipeline({
+      layout: gpu.pipelineLayout,
+      compute: { module: device.createShaderModule({ code: AF.SHADERS.field }), entryPoint: entry }
+    });
+    f.plFluid = mk('csFluid');
+    f.plHeat = mk('csHeat');
+    f.plEmit = mk('csEmit');
+
+    // Two compute bind groups: A reads into B and B reads into A. The render bind groups bind
+    // bufA read-only at 12, so the four dispatches of a frame have to end where they started.
+    f.bgAB = gpu.makeBG(gpu.dummyDepthView, gpu.dummyHdrView, null, f.bufA, f.bufB, f.upBuf, f.metaBuf);
+    f.bgBA = gpu.makeBG(gpu.dummyDepthView, gpu.dummyHdrView, null, f.bufB, f.bufA, f.upBuf, f.metaBuf);
+    f.descFluid = { label: 'fluidStep' };
+    f.descHeat = { label: 'heatStep' };
+    f.descEmit = { label: 'emit' };
+    // Chromium renamed dispatchCompute to dispatchWorkgroups; bind whichever this build has so
+    // the frame path never looks a method up per dispatch.
+    f.workgroupCount = (typeof GPUComputePassEncoder !== 'undefined' &&
+      GPUComputePassEncoder.prototype.dispatchWorkgroups)
+      ? function (p, n) { p.dispatchWorkgroups(n); }
+      : function (p, n) { p.dispatchCompute(n); };
+    f.lastValues = new Float32Array(FLOATS);
+    return f;
+  }
+
+  function qWrite(gpu, buf, data) {
+    gpu.device.queue.writeBuffer(buf, 0, data);
+  }
+
+  // ---- per tick ---------------------------------------------------------------
+  // Pack the 3 CPU values every cell has into the single upload buffer and hand it over
+  // (G05 counts this call and its size). No allocation: the loop only writes floats.
+  // HOT-BEGIN: runs 30 times a second from the game loop.
+  function pack(f, s) {
+    const up = f.up, stall = f.stall;
+    for (let c = 0; c < NC; c++) {
+      const o = c * 3;
+      up[o] = s.cellFluid[c];
+      up[o + 1] = s.cellTemp[c];
+      up[o + 2] = stall[c] !== 0 ? 0 : s.cellFlow[c];
+    }
+    f.gpu.device.queue.writeBuffer(f.upBuf, 0, up);
+    f.uploads++;
+    f.uploadBytes = UPL_BYTES;
+  }
+  function upload(f, s) {
+    if (f.paused === 0) pack(f, s);
+  }
+  // HOT-END
+
+  // ---- per frame --------------------------------------------------------------
+  // 3 compute passes, four dispatches: two fluid substeps, one heat step, one emit.
+  // Chromium renamed dispatchCompute to dispatchWorkgroups, so the name is resolved at boot.
+  function dispatch(f, enc) {
+    const wg = f.workgroupCount;
+    let p = enc.beginComputePass(f.descFluid);
+    p.setPipeline(f.plFluid); p.setBindGroup(0, f.bgAB); wg(p, f.groups); p.end();
+    p = enc.beginComputePass(f.descFluid);
+    p.setPipeline(f.plFluid); p.setBindGroup(0, f.bgBA); wg(p, f.groups); p.end();
+    p = enc.beginComputePass(f.descHeat);
+    p.setPipeline(f.plHeat); p.setBindGroup(0, f.bgAB); wg(p, f.groups); p.end();
+    p = enc.beginComputePass(f.descEmit);
+    p.setPipeline(f.plEmit); p.setBindGroup(0, f.bgBA); wg(p, f.groups); p.end();
+    f.passes += 4; f.dispatches += 4; f.steps++;
+    f.framePasses += 4; f.frameDispatches += 4;
+  }
+
+  function step(f, enc) {
+    if (f.paused) return;
+    dispatch(f, enc);
+  }
+
+  // close() runs once per rendered frame so G01 can assert on every frame, not an average.
+  function frameClose(f) {
+    f.frames++;
+    if (f.minPasses === 0 || f.framePasses < f.minPasses) f.minPasses = f.framePasses;
+    if (f.framePasses > f.maxPasses) f.maxPasses = f.framePasses;
+    if (f.minDispatches === 0 || f.frameDispatches < f.minDispatches) f.minDispatches = f.frameDispatches;
+    if (f.frameDispatches > f.maxDispatches) f.maxDispatches = f.frameDispatches;
+    f.statsFrames = f.frames;
+    f.framePasses = 0; f.frameDispatches = 0;
+  }
+
+  // ---- read back --------------------------------------------------------------
+  // The one place a field buffer is mapped. Calls go through the wrapped mapAsync so a test can
+  // tell a production read back from a hook read back; the counter only moves while reading.
+  function readA(f, cb) {
+    const device = f.gpu.device;
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(f.bufA, 0, f.rdBuf, 0, BYTES);
+    device.queue.submit([enc.finish()]);
+    device.mapAsyncWrap(f.rdBuf, 0, BYTES).then(() => {
+      const view = f.rdBuf.getMappedRange();
+      const out = new Float32Array(view.slice(0));
+      f.rdBuf.unmap();
+      cb(out);
+    }, () => cb(null));
+  }
+
+  // Sum of every voxel component, truncated to an integer that survives a JSON round trip.
+  // Two runs of the same field have to produce the same number (G06).
+  function sumOf(a) {
+    let s = 0;
+    for (let i = 0; i < a.length; i++) s += a[i];
+    return Math.round(s * 1000) / 1000;
+  }
+
+  // ---- test hooks -------------------------------------------------------------
+  // The acceptance probes (docs/acceptance.md G01..G06, Z03, Z04) drive the field by hand, so
+  // everything they need is a plain function on one object built once at boot. Allocation here is
+  // fine: the frame path never touches it.
+  function hooks(f, sim) {
+    const gpu = f.gpu, device = gpu.device;
+    const h = {
+      // G01: the per frame counters, and whether the field is actually non zero
+      stats: function () {
+        return {
+          frames: f.frames, passes: f.passes, dispatches: f.dispatches, steps: f.steps,
+          minPasses: f.minPasses, maxPasses: f.maxPasses,
+          minDispatches: f.minDispatches, maxDispatches: f.maxDispatches,
+          uploads: f.uploads, uploadBytes: f.uploadBytes, workgroup: f.workgroup,
+          bytes: BYTES, paused: f.paused, tick: sim ? sim.tick : 0,
+          mapCalls: device.mapCalls, mapCallsAll: device.mapCallsAll,
+          checksum: f.lastChecksum,
+          creates: device.counters, draws: gpu.draws.frame
+        };
+      },
+      // Read the whole of fieldA back. This is a hook read, so it goes through mapAsyncWrap and
+      // the counter only moves while the acceptance window (mapStart) is open.
+      checksum: function () {
+        return new Promise(function (res) {
+          readA(f, function (a) { res(a ? sumOf(a) : -1); });
+        });
+      },
+      // The four channels of the given voxel indices, plus the whole field checksum
+      values: function (cells) {
+        return new Promise(function (res) { values(f, cells, res); });
+      },
+      // Take the field out of the frame loop and start from a known state. pairs is
+      // [[cell, degrees], ...] and only sets the uploaded boundary temperature.
+      reset: function (pairs) { reset(f, pairs, 1); return 1; },
+      step: function (n) { stepNow(f, n); return f.steps; },
+      // Advance the field and the boundary conditions together, out of the frame loop (G03)
+      run: function (n) {
+        for (let i = 0; i < n; i++) { pack(f, sim.s); stepNow(f, 1); }
+        return f.steps;
+      },
+      // Run the per tick upload once against the live world (G03 lights a real pipe run)
+      upload: function () { upload(f, sim.s); return f.uploads; },
+      // Force the uploaded flow of one cell to zero without touching the simulation
+      stall: function (cell, on) { f.stall[cell] = on ? 1 : 0; return f.stall[cell]; },
+      unstallAll: function () { f.stall.fill(0); return 1; },
+      setWorkgroup: function (n) { return setWorkgroup(f, n) ? f.workgroup : -1; },
+      setHaze: function (gain, reach, cut) { setHaze(f, gain, reach, cut); return f.meta[14]; },
+      setMeta: function (i, v) { setMeta(f, i, v); return f.meta[i]; },
+      // Test only: point the haze pass at another depth texture so a probe can tell a broken
+      // depth resolve apart from a broken depth read.
+      bindDepth: function (view) {
+        f.gpu.bgDistort = f.gpu.makeBG(view, f.gpu.hdrView);
+        return f.gpu.bgDistort ? 'ok' : 'no';
+      },
+      features: function () {
+        const out = [];
+        f.gpu.device.features.forEach((k) => out.push(k));
+        return out.join(' ');
+      },
+      live: function (on) { f.paused = on ? 0 : 1; return f.paused; },
+      // G04/G05: open a measurement window on the production path. Nothing inside it may map.
+      mapStart: function () {
+        device.mapCalls = 0; device.mapCallsAll = 0; device.mapCounting = 1;
+        h.tickAt = sim.tick; h.uploadAt = f.uploads; h.timeAt = performance.now();
+        return sim.tick;
+      },
+      mapStop: function () {
+        device.mapCounting = 0;
+        return { mapCalls: device.mapCalls, mapCallsAll: device.mapCallsAll,
+          ms: performance.now() - h.timeAt,
+          ticks: sim.tick - h.tickAt, uploads: f.uploads - h.uploadAt, uploadBytes: f.uploadBytes };
+      },
+      // Z04: the create* counters, so a test can snapshot them and demand that they stop moving
+      creates: function () { return device.counters; },
+      // Z03: the two memory sources Chrome offers. measureUserAgentSpecificMemory needs a
+      // cross-origin isolated page, usedJSHeapSize needs --enable-precise-memory-info.
+      heap: function () {
+        const p = globalThis.performance;
+        if (p && p.measureUserAgentSpecificMemory) {
+          return p.measureUserAgentSpecificMemory().then(function (m) { return m.bytes; },
+            function () { return p.memory ? p.memory.usedJSHeapSize : -1; });
+        }
+        return Promise.resolve(p && p.memory ? p.memory.usedJSHeapSize : -1);
+      },
+  // A pipe pair the acceptance test can stall: two adjacent cells that both carry flow, the
+  // second one with enough lit neighbours of its own to stay bright (G03).
+      pipePair: function () {
+        const s = sim.s, flow = s.cellFlow;
+        const xOf = (c) => c % L.GRID_X;
+        const yOf = (c) => ((c / L.GRID_X) | 0) % L.GRID_Y;
+        for (let c = 0; c < NC; c++) {
+          if (flow[c] < 30) continue;
+          const x = xOf(c), y = yOf(c);
+          for (let k = 0; k < 6; k++) {
+            // the partner must stay inside the same row / plane, an index step is not a neighbour
+            if ((k === 0 && x === L.GRID_X - 1) || (k === 1 && x === 0) ||
+                (k === 2 && y === 0) || (k === 3 && y === L.GRID_Y - 1)) continue;
+            const p = c + NB_OFF[k];
+            if (p < 0 || p >= NC || flow[p] < 30) continue;
+            let nb = 0;
+            for (let j = 0; j < 6; j++) {                // the partner's own supply, not c
+              if (j === (k + (k & 1 ? -1 : 1))) continue;
+              const o = p + NB_OFF[j];
+              if (o >= 0 && o < NC && flow[o] >= 30) nb++;
+            }
+            if (nb >= 1) return [c, p];
+          }
+        }
+        return null;
+      },
+      // The hottest machine cell and its neighbours, so a visual probe can frame the heat (R09)
+      hotCell: function () {
+        const t = sim.s.cellTemp;
+        let best = 0, bi = 0;
+        for (let c = 0; c < NC; c++) if (t[c] > best) { best = t[c]; bi = c; }
+        return [bi, best, (bi % L.GRID_X) + 0.5,
+          (((bi / L.GRID_X) | 0) % L.GRID_Y) + 0.5, ((bi / D.Z_STRIDE) | 0) + 0.5];
+      },
+      // The world position of a cell centre, so a test can point the camera at it (same mapping
+      // as hotCell and as the instance positions in src/render.js).
+      cellWorld: function (c) {
+        return [(c % L.GRID_X) + 0.5,
+          (((c / L.GRID_X) | 0) % L.GRID_Y) + 0.5,
+          ((c / D.Z_STRIDE) | 0) + 0.5];
+      },
+    };
+    return h;
+  }
+
+  // While paused the frame loop stops stepping, so the caller owns the field clock.
+  function reset(f, pairs, paused) {
+    const q = f.gpu.device.queue;
+    q.writeBuffer(f.bufA, 0, f.zero);
+    q.writeBuffer(f.bufB, 0, f.zero);
+    f.up.fill(0);
+    if (pairs) for (let i = 0; i < pairs.length; i++) {
+      f.up[pairs[i][0] * 3 + 1] = pairs[i][1];
+    }
+    q.writeBuffer(f.upBuf, 0, f.up);
+    f.steps = 0;
+    f.paused = paused === undefined ? 1 : paused;
+  }
+
+  // Run the same four dispatches outside the frame loop (G02, G06).
+  function stepNow(f, n) {
+    const device = f.gpu.device;
+    for (let i = 0; i < n; i++) {
+      const enc = device.createCommandEncoder();
+      dispatch(f, enc);
+      device.queue.submit([enc.finish()]);
+    }
+  }
+
+  // Rebuild the 3 compute pipelines at another workgroup size (G06). Test only: this is the
+  // one place a pipeline is created after boot.
+  function setWorkgroup(f, size) {
+    if (f.wgSizes.indexOf(size) < 0) return false;
+    const device = f.gpu.device;
+    const code = AF.SHADERS.field.replace('const WORKGROUP : u32 = 8u;',
+      'const WORKGROUP : u32 = ' + size + 'u;');
+    const mod = device.createShaderModule({ code: code });
+    const mk = (entry) => device.createComputePipeline({
+      layout: f.gpu.pipelineLayout,
+      compute: { module: mod, entryPoint: entry }
+    });
+    if (f.plFluid.destroy) f.plFluid.destroy();
+    if (f.plHeat.destroy) f.plHeat.destroy();
+    if (f.plEmit.destroy) f.plEmit.destroy();
+    if (f.wgMod && f.wgMod.destroy) f.wgMod.destroy();
+    f.wgMod = mod;
+    f.plFluid = mk('csFluid'); f.plHeat = mk('csHeat'); f.plEmit = mk('csEmit');
+    f.workgroup = size;
+    f.groups = NC / size;
+    return true;
+  }
+
+  // values(cells) reads the four channels of the given voxel indices.
+  function values(f, cells, cb) {
+    readA(f, (a) => {
+      if (!a) { cb(null); return; }
+      f.lastChecksum = sumOf(a);
+      const out = [];
+      for (let i = 0; i < cells.length; i++) {
+        const o = cells[i] * VF;
+        out.push([a[o], a[o + 1], a[o + 2], a[o + 3]]);
+      }
+      cb(out);
+    });
+  }
+
+  // Retune a metadata slot without rebuilding anything. The acceptance probe uses this to find a
+  // haze strength that is clearly visible, and a test that changes a field coefficient would
+  // otherwise have to hard code the number twice.
+  function setMeta(f, i, v) {
+    f.meta[i] = v;
+    writeMeta(f);
+  }
+
+  // The haze knobs: gain (how far a hot patch moves the sample), reach (how far back along
+  // the ray the field is walked) and cut (how hot it has to be before it displaces anything).
+  function setHaze(f, gain, reach, cut) {
+    if (gain !== undefined) f.meta[14] = gain;
+    if (reach !== undefined) f.meta[16] = reach;
+    if (cut !== undefined) f.meta[17] = cut;
+    writeMeta(f);
+  }
+
+  const FIELD = {
+    create: create, upload: upload, step: step, frameClose: frameClose,
+    dispatch: dispatch, readA: readA, values: values, sumOf: sumOf,
+    reset: reset, stepNow: stepNow, setWorkgroup: setWorkgroup,
+    setMeta: setMeta, setHaze: setHaze, hooks: hooks,
+    BYTES: BYTES, UPL_BYTES: UPL_BYTES, VF: VF,
+    HEAT_DIFF: HEAT_DIFF, FLUID_DECAY: FLUID_DECAY, HEAT_REF: HEAT_REF,
+    HAZE_GAIN: HAZE_GAIN, HAZE_REACH: HAZE_REACH, HAZE_CUT: HAZE_CUT
+  };
+  AF.FIELD = FIELD;
+  if (typeof module !== 'undefined' && module.exports) module.exports = FIELD;
 })();
 
 /* ---- src/render.js ---- */
@@ -3047,9 +3828,17 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
       geom: geom, index: comb.index, base: comb.base, stride: comb.stride,
       islandBase: comb.stride * comb.parts, islandCount: island.count,
       islandVerts: island.data.length / M.VERT_FLOATS,
-      textures: tex.list, perm: tex.perm
+      textures: tex.list, perm: tex.perm,
+      simUpload: sim.s.simUpload            // the per tick upload the GPU field reads
     };
   }
+
+  // Which parts let the GPU field set their emissive instead of the CPU: 1 = fluid glow,
+  // 2 = heat glow. See src/shaders/common.wgsl (the emissive channel).
+  const FIELD_SEL = new Int32Array(16);
+  FIELD_SEL[M.PART.PIPE_FLUID] = 1;
+  FIELD_SEL[M.PART.COIL] = 2;
+  FIELD_SEL[M.PART.MOUTH] = 2;
 
   // ---- instance writer ---------------------------------------------------------
   // Layout matches AF.LAYOUT.INSTANCE_BYTES: posScale(4) quat(4) misc(4) with
@@ -3077,7 +3866,7 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
       // The cut sits above the brightest cloud sea puff (~1.5 linear) and below every emissive
       // part, so a large bright background cannot add a screen wide veil over the island.
       sunI: 3.40, exposure: 0.95, shadowOn: 1, bloomOn: 1, bloomCut: 1.70, bloomSpread: 2.6,
-      bloomGain: 3.2, drawsLast: 0
+      bloomGain: 3.2, hazeOn: 1, drawsLast: 0
     };
     // one instance holding the whole island shell: identity transform, own vertex range
     gpu.bufIsland = device.createBuffer({
@@ -3177,6 +3966,7 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
         const e = (kind * list.perKind + i) * list.entry;
         const part = list.table[e] | 0;
         let mat = list.table[e + 1], emis = 0, phase = 0, scale = list.table[e + 7];
+        const sel = FIELD_SEL[part];
         let ox = list.table[e + 2], oy = list.table[e + 3], oz = list.table[e + 4] + BASE_Z[kind];
         switch (part) {
           case PART.ROLLER: phase = spin; break;
@@ -3204,7 +3994,7 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
         const wx = px + (ox * cosR - oy * sinR);
         const wy = py + (ox * sinR + oy * cosR);
         putInst(a, n * IFLOATS, wx, wy, pz + oz, scale, q[0], q[1], q[2], q[3],
-          r.gpu.partBase[part], phase, hot ? emis * 0.3 : emis, mat + 1);
+          r.gpu.partBase[part], phase, hot ? emis * 0.3 : emis, mat + 1 + sel * 16);
         n++;
       }
     }
@@ -3268,7 +4058,8 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
       const ox = list.table[e + 2], oy = list.table[e + 3], oz = list.table[e + 4] + BASE_Z[kind];
       putInst(r.ghostArr, i * IFLOATS, px + ox * cosR - oy * sinR, py + ox * sinR + oy * cosR,
         pz + oz, 1, r.q[0], r.q[1], r.q[2], r.q[3],
-        r.gpu.partBase[list.table[e] | 0], 0, 0, list.table[e + 1] + 1);
+        r.gpu.partBase[list.table[e] | 0], 0, 0,
+        list.table[e + 1] + 1 + FIELD_SEL[list.table[e] | 0] * 16);
     }
     r.gpu.device.queue.writeBuffer(r.gpu.bufGhost, 0, r.ghostArr, 0, count * IFLOATS);
     r.nGhost = count;
@@ -3288,6 +4079,7 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
     sc[64] = time; sc[65] = (2 * cam.sunSpan) / AF.GPU.SHADOW;
     sc[66] = r.shadowOn; sc[67] = r.exposure;
     sc[68] = r.bloomOn; sc[69] = r.bloomCut; sc[70] = r.bloomSpread; sc[71] = r.bloomGain;
+    // scene.params.w is the bloom strength; the haze reads its own constants (binding 15)
     AF.GPU.uploadScene(gpu);
   }
 
@@ -3324,6 +4116,10 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
     d.frame = 0;
     const enc = device.createCommandEncoder();
 
+    // The field advances first (3 compute passes, four dispatches) so every pass below reads
+    // the values this frame produced, and never the buffer a dispatch is writing.
+    AF.FIELD.step(gpu.field, enc);
+
     if (r.shadowOn) {
       d.begin('shadow', enc.beginRenderPass(gpu.descShadow));
       d.inner.setBindGroup(0, gpu.bgShadow);      // binding 2 must not be the live depth target
@@ -3338,6 +4134,21 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
       d.draw(r.islandCount);
       d.end();
     }
+
+    // Depth prepass (plan 8, pass 4): the island, the buildings and the items once more into the
+    // single sampled depth texture the heat haze pass reads.
+    d.begin('depthPre', enc.beginRenderPass(gpu.descDepthPre));
+    d.inner.setBindGroup(0, gpu.bgWrite);
+    d.inner.setIndexBuffer(gpu.indexBuf, 'uint16');
+    d.inner.setPipeline(gpu.pipes.depthRock);     // same displacement as in the colour pass
+    d.inner.setVertexBuffer(0, gpu.bufIsland);
+    d.draw(r.islandCount);
+    d.inner.setPipeline(gpu.pipes.depthParts);
+    d.inner.setVertexBuffer(0, gpu.bufPart);
+    d.drawIndexed(gpu.indexCount, r.nParts);
+    d.inner.setVertexBuffer(0, gpu.bufItem);
+    d.drawIndexed(gpu.indexCount, r.nItems);
+    d.end();
 
     d.begin('sky', enc.beginRenderPass(gpu.descSky));
     d.inner.setBindGroup(0, gpu.bgWrite);         // this pass writes hdr, so it must not sample it
@@ -3375,15 +4186,23 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
       fsPass(d, enc, 'bloomUpV', gpu.descBloom0, gpu.bgBloom1, gpu.pipes.bloomUpV);
     }
 
+    // Heat haze (plan 8, pass 13): always one draw so the pass layout cannot change between
+    // frames. With the haze off the same pass copies the frame through instead of displacing it,
+    // which is what R09 compares against.
+    fsPass(d, enc, 'distort', gpu.descDistort, gpu.bgDistort,
+      r.hazeOn > 0 ? gpu.pipes.haze : gpu.pipes.hazeOff);
+
     gpu.descPost.colorAttachments[0].view = gpu.ctx.getCurrentTexture().createView();
     d.begin('composite', enc.beginRenderPass(gpu.descPost));
-    d.inner.setBindGroup(0, gpu.bgComposite);     // reads the resolved hdr plus the bloom
+    // The composite reads the hazed frame; with the haze off it reads the HDR resolve directly.
+    d.inner.setBindGroup(0, r.hazeOn > 0 ? gpu.bgCompositeDist : gpu.bgComposite);
     d.inner.setPipeline(gpu.pipes.composite);
     d.draw(3);
     d.end();
 
     device.queue.submit([enc.finish()]);
     d.close();
+    AF.FIELD.frameClose(gpu.field);
     r.drawsLast = d.frame;
   }
 
@@ -3671,6 +4490,7 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
       while (acc >= DT) {
         AF.RENDER.snapshotPrev(ren);
         AF.SIM.step(sim);
+        AF.FIELD.upload(gpu.field, sim.s);     // one writeBuffer of the boundary conditions (G05)
         acc -= DT;
       }
       gameT += dt;
@@ -3725,6 +4545,7 @@ fn fsComposite(@builtin(position) px : vec4f) -> @location(0) vec4f {
       for (let i = 0; i < warm; i++) AF.SIM.step(sim);
       bindInput();
       api.debug = { ren: ren, cam: cam, gpu: gpu, sim: sim };
+      api.field = AF.FIELD.hooks(gpu.field, sim);   // acceptance probes (docs/acceptance.md G/Z)
       api.gpu = 'ok';
       if (boot && boot.classList) boot.classList.add('live');
       last = performance.now();

@@ -75,13 +75,13 @@
 |---|---|---|---|---|
 | R01 | 開機與解析度 | `node tests/verify.js --full` | 無 console 錯誤、取得 device、繪圖緩衝固定 1920×1200 | devicePixelRatio 改變不影響緩衝尺寸 |
 | R02 | 零網路請求 | `node tests/verify.js --full` | 以 file:// 開啟，CDP 的 requestWillBeSent 只有文件本身 | 請求數 = 1 |
-| R03 | draw call 上限 | `node tests/verify.js --full` | 包膜計數器統計每幀所有 pass 的 draw 家族呼叫（min/max/135 幀），並比對計畫 §8 的 pass 配置：shadow 3 + sky 1 + scene 4 + bloom 5 + composite 1 | 每幀 ≤ 30（實測 min = max = 14）、pass 配置逐項相符 |
-| R04 | 壓力場景實例量 | `node tests/verify.js --full` | `?scene=pressure`：蛇形 27 排、27 台採礦機、單熔爐瓶頸、3 組流體網路；回報 items／parts／nets／每幀 draw | items ≥ 2000、parts 1500..8192、nets ≥ 2、每幀 ≤ 30（實測 2445／4488／3／14） |
+| R03 | draw call 上限 | `node tests/verify.js --full` | 包膜計數器統計每幀所有 pass 的 draw 家族呼叫（min/max，135 幀），並比對計畫 §8 的 pass 配置：shadow 3 + depthPre 3 + sky 1 + scene 4 + bloom 5 + distort 1 + composite 1 | 每幀 ≤ 30（實測 min = max = 18）、pass 配置逐項相符 |
+| R04 | 壓力場景實例量 | `node tests/verify.js --full` | `?scene=pressure`：蛇形 27 排、27 台採礦機、單熔爐瓶頸、3 組流體網路；回報 items／parts／nets／每幀 draw | items ≥ 2000、parts 1500..8192、nets ≥ 2、每幀 ≤ 30（實測 2445／4488／3／18） |
 | R05 | 全程序化內容 | `node tests/verify.js --full` | 開機生成的紋理清單與尺寸：rockNoise 256、cloudNoise 256、detailNoise 128、rockNormal 128，外加 perm 表 | 四張都在 `gpu.tex` 且尺寸正確（交付檔不含外部資源由 S01／S02 檢查） |
 | R06 | 太陽為主要光源 | `node tests/verify.js --full` | 凍結後 sunI 3.4 → 0.68，比較全圖平均亮度 | 下降 ≥ 25%（實測 33.5%） |
 | R07 | 陰影貼圖正確 | `node tests/verify.js --full` | 同框開／關 shadow pass，取變暗的像素集合比較平均亮度；再取兩張關陰影的差當雜訊基線 | 變暗 ≥ 20%、殘留 < 3%（實測 21.0%／0.00%，95,453 px） |
 | R08 | bloom 後處理 | `node tests/verify.js --full` | 以反應爐核心投影為圓心量 0–12 px 與 14–40 px 環域亮度，另查全圖平均不可被抬成白霧 | 近環 ≥ 1.35×、中環 ≥ 1.10×、全圖平均上升 < 6%（實測 1.47×／1.18×，158.4→159.0） |
-| R09 | 熱浪扭曲 | `node tests/verify.js --full` | 開／關 distort 逐像素比較：高溫區有位移、低溫區沒有（M3 才接上，M2 不宣稱） | M3：高溫區差異像素 > 5%、低溫區 < 1% |
+| R09 | 熱浪扭曲 | `node tests/verify.js --full` | 凍結模擬與相機後對準一台機器，用 `cellTemp` 邊界把該格推到 95 °C（場自己算出熱區），再開／關 distort 逐像素比較：熱源投影周圍 140×140 px 要有位移、左上 200×120 px 的低溫區不可以 | M3：高溫區差異像素 > 5%、低溫區 < 1%（實測 20.6%／0.00%，平均差 4.5/255） |
 | R10 | 預覽幽靈模型 | `node tests/verify.js --full` | 指標移到空甲板＝合法、同格改選採礦機（無礦脈）＝非法、移到天空＝無幽靈；只比幽靈_box_ 內兩幀色差 | 合法 g−r > 0、非法 g−r < 0、分離 > 30（實測 +14／−70，分離 84） |
 | R11 | 軌道攝影機 | `node tests/verify.js --full` | 以 CDP 送出右鍵拖曳、中鍵拖曳、滾輪 3 格，各自與基準幀比較並讀回 yaw／pitch／target／dist | 三種操作平均亮度差 > 0.04（實測 0.078／0.054／0.077）且 dist 變小 |
 | R12 | raycast 吸附到高度 | `node tests/verify.js --full` | 投影已知世界座標再反查 pick：空甲板 z=3、高台 z=4、高架帶 z=4、反應爐本體、開闊天空 | 四個目標 (x,y,z) 全中且天空為 miss |
@@ -94,12 +94,12 @@
 
 | id | 項目 | 指令 | 預期結果 | 門檻 |
 |---|---|---|---|---|
-| G01 | compute 有執行 | `node tests/verify.js --full` | 每幀 compute pass 與 dispatch 計數、場 storage 非全零 | compute ≥ 3、dispatch ≥ 4、checksum > 0 |
-| G02 | 熱擴散單調 | `node tests/verify.js --full` | 單一熱源格（100 °C）10 tick 後鄰格、2 格、4 格遠的值單調遞減 | 鄰格 > 0.1×源、4 格遠 < 0.01×源 |
-| G03 | 流體場跟隨 CPU 數值 | `node tests/verify.js --full` | 把某管的 cellFlow 設 0 後該區fluidRender 衰減，相隣有流量的管仍亮 | 30 tick 衰減 > 50%、相隣管亮度不低於 80% |
-| G04 | 不把場讀回 CPU | `node tests/verify.js --full` | mapAsync 計數器在正式路徑上為 0（timestamp 與測試钩子分開計數） | 模擬相關 mapAsync = 0 |
-| G05 | 每 tick 上傳邊界條件 | `node tests/verify.js --full` | writeBuffer(simUpload) 次數與大小、與 tick 數對照 | 次數 = tick 數（30/s ±1）、size = 98304 |
-| G06 | 無競爭條件 | `node tests/verify.js --full` | 同一初始場以 workgroup 8、16、64 各跑 60 tick | 三次 fieldChecksum 完全相同 |
+| G01 | compute 有執行 | `node tests/verify.js --full` | 每幀 compute pass 與 dispatch 計數、場 storage 非全零 | compute ≥ 3、dispatch ≥ 4、checksum > 0（實測 640 幀、最差幀 4 pass／4 dispatch、checksum 75.268） |
+| G02 | 熱擴散單調 | `node tests/verify.js --full` | 單一熱源格（100 °C）10 tick 後鄰格、2 格、4 格遠的值單調遞減 | 鄰格 > 0.1×源、4 格遠 < 0.01×源（實測源 0.827、鄰格 0.166 = 0.201×、2 格 0.030 = 0.036×、4 格 0.00049 = 5.9e-4×，單調遞減） |
+| G03 | 流體場跟隨 CPU 數值 | `node tests/verify.js --full` | 把某管的 cellFlow 設 0 後該區fluidRender 衰減，相隣有流量的管仍亮 | 30 tick 衰減 > 50%、相隣管亮度不低於 80%（實測 0.678→0.029 = −95.8%、隔壁 0.694→0.679 = 97.9%） |
+| G04 | 不把場讀回 CPU | `node tests/verify.js --full` | mapAsync 計數器在正式路徑上為 0（timestamp 與測試钩子分開計數） | 模擬相關 mapAsync = 0（實測 4.0 s／121 tick 的正式視窗內 mapAsync 0 次；計數器在視窗開啟時歸零，測試 hook 的場讀回都安排在視窗之外） |
+| G05 | 每 tick 上傳邊界條件 | `node tests/verify.js --full` | writeBuffer(simUpload) 次數與大小、與 tick 數對照 | 次數 = tick 數（30/s ±1）、size = 98304（實測 121 次上傳／121 tick、30.2 tick/s、每次 98,304 B） |
+| G06 | 無競爭條件 | `node tests/verify.js --full` | 同一初始場以 workgroup 8、16、64 各跑 60 tick | 三次 fieldChecksum 完全相同（實測三次都是 108.083） |
 
 ## Z 每幀零配置
 
@@ -107,8 +107,8 @@
 |---|---|---|---|---|
 | Z01 | 熱路徑靜態掃描 | `node tools/hotscan.js` | HOT-BEGIN/HOT-END 區間內無 new、物件字面量、陣列字面量、回呼方法、樣板字串、展開 | 命中數 = 0（報出每個命中位置） |
 | Z02 | Node 堆積不增長 | `node tests/alloc.js` | 10000 tick 的 heapUsed 增量 | < 256 KB（每 tick < 26 B） |
-| Z03 | Chrome 堆積不增長 | `node tests/verify.js --full` | 60 s 壓力場景的 used heap 增量與鋸齒幅度 | 增量 < 4 MB、單次鋸齒 < 2 MB |
-| Z04 | GPU 物件不重建 | `node tests/verify.js --full` | 第 100 幀之後 createBuffer/Texture/BindGroup/RenderPipeline/Sampler 計數 | 全部 = 0 |
+| Z03 | Chrome 堆積不增長 | `node tests/verify.js --full` | 60 s 壓力場景的 used heap 增量與鋸齒幅度（`performance.memory.usedJSHeapSize`，無頭 Chrome 加 `--enable-precise-memory-info`；`file://` 拿不到 `measureUserAgentSpecificMemory`） | 增量 < 4 MB、單次鋸齒 < 2 MB（實測 −16.32 MB／0.49 MB，31 樣本 31.4→16.0 MB） |
+| Z04 | GPU 物件不重建 | `node tests/verify.js --full` | 包膜 `device.create*`（buffer／texture／sampler／bindGroup／renderPipeline／computePipeline／shaderModule）計數，取第 100 幀前後兩張快照 | 全部 = 0（實測 frame 188→640 全部計數不變；開機共 buffer 17、texture 16、sampler 2、bindGroup 12、renderPipeline 17、computePipeline 3、shaderModule 33） |
 | Z05 | HUD 更新節流 | `node tests/verify.js --full` | DOM textContent 寫入次數計數器（每秒） | ≤ 4 次/秒/節點 |
 | Z06 | 音效節點复用 | `node tests/verify.js --full` | 開機建好節點圖，播放期間新建 AudioNode 計數 | ≤ 8 個/秒，且不超過 voice pool |
 | Z07 | WebGPU 必配呼叫白名單 | `node tests/verify.js --full` | 每幀新物件只來自白名單呼叫；其他 create* 為 0，合計有上界 | 每幀白名單呼叫 ≤ 40、其他 create* = 0 |

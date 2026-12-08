@@ -11,6 +11,7 @@
     "camera.js",
     "raycast.js",
     "gpu.js",
+    "field.js",
     "render.js",
     "main.js"
   ],
@@ -20,6 +21,8 @@
     "pbr.wgsl",
     "shadow.wgsl",
     "bloom.wgsl",
-    "composite.wgsl"
+    "distort.wgsl",
+    "composite.wgsl",
+    "field.wgsl"
   ]
 }

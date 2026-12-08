@@ -32,7 +32,11 @@ fn vsParts(@builtin(vertex_index) vi : u32, inst : Inst) -> Out {
   o.clip = scene.viewProj * vec4f(world, 1.0);
   o.world = world;
   o.normal = normalize(nrm);
-  o.matEm = vec2f(select(v.a.w, inst.misc.w - 1.0, inst.misc.w > 0.5), inst.misc.z);
+  // misc.w is the palette index plus the emissive selector (see common.wgsl: emissiveOf)
+  let w = max(inst.misc.w - 1.0, 0.0);
+  let sel = floor(w / 16.0);
+  o.matEm = vec2f(select(v.a.w, w - sel * 16.0, inst.misc.w > 0.5),
+    emissiveOf(sel, inst.misc.z, inst.posScale.xyz));
   o.fogDepth = length(world - scene.camPosFov.xyz);
   return o;
 }
@@ -51,7 +55,7 @@ fn vsRock(@builtin(vertex_index) vi : u32, inst : Inst) -> Out {
   o.clip = scene.viewProj * vec4f(world, 1.0);
   o.world = world;
   o.normal = normalize(qrot(inst.quat, v.b.xyz) + v.b.xyz * n * 0.35);
-  o.matEm = vec2f(v.a.w, inst.misc.z);
+  o.matEm = vec2f(v.a.w, emissiveOf(floor(inst.misc.w), inst.misc.z, inst.posScale.xyz));
   o.fogDepth = length(world - scene.camPosFov.xyz);
   return o;
 }

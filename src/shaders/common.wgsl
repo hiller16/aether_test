@@ -51,6 +51,33 @@ struct VGeom {
 @group(0) @binding(10) var hdrSampler : sampler;
 @group(0) @binding(11) var<storage, read> geom : array<VGeom>;
 
+// The GPU field of src/field.js: one vec4 per logic cell (fluidRender, heatRender, prevFluid,
+// radiance). The bind group always points this slot at the buffer a frame's dispatches leave the
+// data in, so a shader never has to know which half of the ping-pong it is reading. Modules that
+// do not want it declare nothing; the compute module redeclares 12..15 for its own use.
+@group(0) @binding(12) var<storage, read> glowField : array<vec4<f32>>;
+
+// World space is one unit per cell in x, y and z, so a voxel index is the floored position.
+fn glowIndex(p : vec3f) -> u32 {
+  let x = clamp(i32(floor(p.x)), 0, 31);
+  let y = clamp(i32(floor(p.y)), 0, 31);
+  let z = clamp(i32(floor(p.z)), 0, 7);
+  return u32(x) + 32u * (u32(y) + 32u * u32(z));
+}
+
+// What a part actually emits. Instance misc.w packs the palette index with a selector:
+//   sel 0  the CPU factor, which is also the ceiling every other mode is scaled by
+//   sel 1  the fluid field, so a pipe run lights up where the GPU says fluid is
+//   sel 2  the heat field, dilated by one voxel so the glow reaches past the machine
+// sel >= 3 or an emissive ceiling of 0 turns a part off, which is what keeps the terrain, the
+// cloud sea and the placement preview from picking up glow while they pass through the field.
+fn emissiveOf(sel : f32, cpu : f32, p : vec3f) -> f32 {
+  if (cpu <= 0.0 || sel < 0.5 || sel > 2.5) { return cpu; }
+  let v = glowField[glowIndex(p)];
+  if (sel < 1.5) { return cpu * clamp(v.x + max(v.x - v.z, 0.0) * 0.35, 0.0, 1.5); }
+  return cpu * clamp(v.w * 1.15, 0.0, 1.5);
+}
+
 // A geometry vertex. material.x indexes the palette, material.y is an emissive/displacement hint.
 struct VIn {
   @location(0) pos : vec3f,

@@ -1,8 +1,8 @@
 # Aether Forge（乙太鍛造廠）
 
 WebGPU 的 3D 程序化浮空島自動化工廠：**單一交付檔 `dist/index.html`**，無引擎、無貼圖、無模型、零網路請求。
-目前進度：**M2 基本渲染完成**（每幀 14 draw call；`node tests/verify.js --full` 109/109 全綠）。
-下一步 M3：WebGPU compute 的流體／熱場、管線發光、熱浪扭曲。
+目前進度：**M3 GPU 場模擬完成**（每幀 18 draw call + 4 個 compute pass／4 次 dispatch；`node tests/verify.js --full` 119/119 全綠）。
+下一步 M4：命令記錄與倒帶（按住 Z 回退 30 秒）、框選藍圖複製／旋轉／貼上。
 
 ## 操作
 
