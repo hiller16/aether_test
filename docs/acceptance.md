@@ -80,7 +80,7 @@
 | R05 | 全程序化內容 | `node tests/verify.js --full` | 開機生成的紋理清單與尺寸：rockNoise 256、cloudNoise 256、detailNoise 128、rockNormal 128，外加 perm 表 | 四張都在 `gpu.tex` 且尺寸正確（交付檔不含外部資源由 S01／S02 檢查） |
 | R06 | 太陽為主要光源 | `node tests/verify.js --full` | 凍結後 sunI 3.4 → 0.68，比較全圖平均亮度 | 下降 ≥ 25%（實測 33.5%） |
 | R07 | 陰影貼圖正確 | `node tests/verify.js --full` | 同框開／關 shadow pass，取變暗的像素集合比較平均亮度；再取兩張關陰影的差當雜訊基線 | 變暗 ≥ 20%、殘留 < 3%（實測 21.0%／0.00%，95,453 px） |
-| R08 | bloom 後處理 | `node tests/verify.js --full` | 以反應爐核心投影為圓心量 0–12 px 與 14–40 px 環域亮度，另查全圖平均不可被抬成白霧 | 近環 ≥ 1.35×、中環 ≥ 1.10×、全圖平均上升 < 6%（實測 1.47×／1.18×，158.4→159.0） |
+| R08 | bloom 後處理 | `node tests/verify.js --full` | 以反應爐核心投影為圓心量 0–12 px 與 14–40 px 環域亮度，另查全圖平均不可被抬成白霧 | 近環 ≥ 1.35×、中環 ≥ 1.10×、全圖平均上升 < 6%（實測 1.47×／1.18×，158.4→159.0；M6 讓這條自己建場景與錨點之後穩定在**近環 2.47×、中環 1.67×、遠環 1.15×，全圖 159.3→160.1**，三次乾淨副本的數字一模一樣） |
 | R09 | 熱浪扭曲 | `node tests/verify.js --full` | 凍結模擬與相機後對準一台機器，用 `cellTemp` 邊界把該格推到 95 °C（場自己算出熱區），再開／關 distort 逐像素比較：熱源投影周圍 140×140 px 要有位移、左上 200×120 px 的低溫區不可以 | M3：高溫區差異像素 > 5%、低溫區 < 1%（實測 20.6%／0.00%，平均差 4.5/255） |
 | R10 | 預覽幽靈模型 | `node tests/verify.js --full` | 指標移到空甲板＝合法、同格改選採礦機（無礦脈）＝非法、移到天空＝無幽靈；只比幽靈_box_ 內兩幀色差 | 合法 g−r > 0、非法 g−r < 0、分離 > 30（實測 +14／−70，分離 84） |
 | R11 | 軌道攝影機 | `node tests/verify.js --full` | 以 CDP 送出右鍵拖曳、中鍵拖曳、滾輪 3 格，各自與基準幀比較並讀回 yaw／pitch／target／dist | 三種操作平均亮度差 > 0.04（實測 0.078／0.054／0.077）且 dist 變小 |
@@ -132,8 +132,8 @@
 |---|---|---|---|---|
 | S01 | 單一自含檔案 | `node tools/check.js` | dist/index.html 存在、無 script src、link、fetch、css url() | 全部通過（FAIL 數 = 0） |
 | S02 | 無第三方引擎 | `node tools/check.js` | 無 three、babylon、playcanvas、gl-matrix、jsdelivr、unpkg 字樣 | 命中數 = 0 |
-| S03 | 檔案大小 | `node tools/check.js` | 回報原始與 gzip 位元組數（Node zlib level 9） | raw ≤ 1500000 B、gzip ≤ 450000 B（M6 實測 raw **323,293 B**、gzip **99,134 B**；M5 是 286,756／87,022，增加的是粒子池、選單與 timestamp） |
-| S04 | minify 版可執行 | `node tests/verify.js --full` | dist/index.min.html 載入無錯誤並通過 R03、R07、R08 抽驗 | 3 條抽驗全綠、回報 min 與 min+gzip（實測 min **167,762 B**、min+gzip **59,983 B**，三條抽驗在 `--full` 內綠） |
+| S03 | 檔案大小 | `node tools/check.js` | 回報原始與 gzip 位元組數（Node zlib level 9） | raw ≤ 1500000 B、gzip ≤ 450000 B（M6 實測 raw **323,616 B**、gzip **99,252 B**；M5 是 286,756／87,022，增加的是粒子池、開局選單與 timestamp） |
+| S04 | minify 版可執行 | `node tests/verify.js --full` | dist/index.min.html 載入無錯誤並通過 R03、R07、R08 抽驗 | 3 條抽驗全綠、回報 min 與 min+gzip（實測 min **167,834 B**、min+gzip **60,002 B**，三條抽驗在 `--full` 內綠） |
 | S05 | 沒有佔位入口 | `node tools/check.js` | 無 TODO/FIXME/not implemented；UI 每個按鈕模擬點擊一次都要有反應 | 無效入口 = 0（實測 `tools/check.js` 三項掃描皆 clean；14 顆按鈕 `.click()` 全部把 `hud.slot()` 切成自己的編號，且每顆的副標都是即時配方文字，例：`up one level`、`3O->2P 2s <90C`、`2P+30A->1C 3s <95C`） |
 | S06 | 雙擊即玩 | `node tests/verify.js --full` | 以 file:// 開啟 10 秒內進入關卡 1、可建造、無錯誤 | 10 s 內 ready 且能放置 1 個建築（實測 **2,535 ms** ready：`scene = "level 1"`、目標文字已顯示、在礦脈格放下一台採礦機（建築 0 → 1）、無 page error。開機預設就是關卡 1，`?level=2`／`?level=3` 換關，`?scene=showcase`／`?scene=pressure` 保留給渲染量測） |
 

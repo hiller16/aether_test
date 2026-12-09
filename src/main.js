@@ -649,6 +649,9 @@
     hudCtx.cpuP50 = percentile(0.50);
     hudCtx.cpuP95 = api.cpuP95;
     hudCtx.gpuMs = gpu && gpu.ts ? gpu.ts.last : 0;
+    // 0 = timestamps not switched on, 1 = on but nothing read back yet, 2 = adapter lacks the
+    // feature. The dashboard picks one fixed string for each case, so the row never allocates.
+    hudCtx.gpuNote = gpu ? (gpu.ts ? (gpu.ts.on > 0 ? 1 : 0) : 2) : 2;
     hudCtx.draws = ren.drawsLast;
     hudCtx.instances = ren.nParts + ren.nItems + ren.nClouds + ren.islandCount;
     hudCtx.reason = reason;

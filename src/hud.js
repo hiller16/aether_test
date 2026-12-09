@@ -237,7 +237,10 @@
     // The GPU row shows the last frame time the timestamp query handed back (P01). An adapter
     // without the feature, or a frame whose read back was still in flight, keeps the row grey.
     hud.gpuMs = c.gpuMs || 0;
-    setText('dash.gpu', hud.gpuMs > 0 ? hud.gpuMs.toFixed(2) + ' ms' : 'not measured');
+    // gpuNote says why an empty row is empty: the switch is off, the first read back is still in
+    // flight, or the adapter has no timestamp queries at all.
+    setText('dash.gpu', hud.gpuMs > 0 ? hud.gpuMs.toFixed(2) + ' ms'
+      : (c.gpuNote === 2 ? 'not supported' : c.gpuNote === 1 ? 'reading...' : 'off (open with ?ts=1)'));
     setText('dash.draw', c.draws + ' / ' + LV.DRAWS);
     setText('dash.inst', '' + c.instances);
     setText('dash.tick', hud.tickRate.toFixed(1) + ' /s');

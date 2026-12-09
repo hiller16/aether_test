@@ -2,10 +2,11 @@
 
 ## 0. 現在在哪
 
-**M5 關卡與介面完成**（K01–K08、Z05–Z07、S05–S06 全綠，`node tests/verify.js --full` **163/163**），
-tag `aether-m5`。開機直接是關卡 1，三關可破（56.1／71.1／92.1 遊戲秒）、憨玩家只過第一關；
-HUD 五個區塊、結算面板、Web Audio 音效（34 節點開機建好、播放 0 新建）都接上了。
-詳細進度與踩坑見 §6，下一步 M6 照 §6.4（P 組效能、開局選單、粒子池）。
+**M6 打磨與效能完成**（P01–P08、R15 全綠，`node tests/verify.js --full` **172/172**、
+在 git 乾淨的副本連跑 3 次都是 172/172），tag `aether-m6`。這是最後一個里程碑：
+GPU timestamp 接上（`?ts=1`）、P 組 3 × 60 s 量測（p50 4.20 ms、p99 9.00 ms、p99.9 10.60 ms、
+30.01 ticks/s、0 追丟）、1024 slot 粒子池（一次 draw call）、開局選單（選關＋世界種子），
+外加使用者驗收 M3–M5 時發現的三個介面與測試問題。詳細進度與踩坑見 §7，最終報告 `docs/report.md`。
 
 | 里程碑 | 狀態 |
 |---|---|
@@ -450,7 +451,123 @@ G02／G03／G06／R09／Z04 的比例與計數每次都在同一位數。
 2. 開局選單／種子輸入框／關卡選擇，R15 粒子池，藍圖槽。
 3. 人工開瀏覽器聽一次音效、看一次三關的畫面（自動測試只驗幾何與數值）。
 
-## 7. 接手必讀
+## 7. M6 做了什麼（打磨與效能）
+
+計畫：`docs/plans/05-m6-polish-perf.md`（WP1 使用者驗收修正 → WP2 粒子池 → WP3 開局選單 →
+WP4 timestamp 與 P 組 → WP5 文件）。門檻一律以 `f582789`（核准版）的 `docs/acceptance.md` 為準，
+**門檻欄沒動一格**，只在後面補實測值。
+
+### 7.1 WP1 使用者驗收 M3–M5 時發現的三個問題
+
+1. **R08 不再依賴前面測試留下的狀態**。舊寫法是「取 bloom 開／關兩幀差最大的像素當錨點」，
+   在 `--full` 裡偶爾落到沒有發光物的地方（近環 1.35×，剛好卡不過）。現在 `__aether.bloomScene(72)`
+   自己把場景建好：找出現有的反應爐（沒有就在 (16,16) 蓋一台）、把核心的溫度／過熱旗標／脈動用的
+   遊戲時鐘釘死、凍結世界、停掉場的推進，再用 `AF.RENDER.partAnchor()` 從 instance 清單讀出核心的
+   世界座標、`__aether.project()` 投影到畫面，**只在該點 140 px 圓盤內**找最大差當錨點，
+   並新增一條斷言「最大差像素必須落在投影 100 px 內」——量錯東西會直接紅，不會僥倖過。
+   門檻 1.35×／1.12×／全圖 <6% 一格沒改。
+2. **介面（1280×800）**
+   - a. `api.scene` 之前在開機時定死 `'level 1'`；換關時現在一起更新，左上狀態列會跟著寫
+     `level 3`。版本字串 `AF.VERSION` 從 `0.0.0-m2` 改成 `0.0.0-m6`，並由 `tests/verify.js`
+     對照 `docs/plans/0N-mK-*.md` 的最新編號（`the version string follows the milestone`）、
+     `tests/hud.js` 再從畫面左上角的文字驗一次。
+   - b. 建造列從 `flex-wrap` 改 `grid`（7 欄 × 104 px）＋按鈕名稱用短名（全名放 `title` 與選取列），
+     目標面板 `bottom` 從 104 px 抬到 154 px。新增兩條數字斷言：建造列頂邊在目標面板底邊之下
+     （實測 667 > 646，重疊 0 px）、每顆按鈕 `scrollWidth <= clientWidth`（14 顆全過，
+     之前 `2 ramp belt`／`3 elevated belt`／`6 drop tube` 三顆被截）。
+   - c. `mesh.buildIsland()` 多接一個 `terrainTag`，甲板方塊照 TAG 選調色盤：礦脈 = 6（鏽橙）、
+     間歇泉 = 8（會發光）、泉水 = 9（淺藍）；**沒有新增調色盤 slot、沒有多一次 draw call**。
+     `tests/hud.js` 從標準軌道視角取四種格子的甲板像素比色度（礦脈暖差 +36、間歇泉冷差 +62 且亮度
+     197 vs 180、泉水冷差 +41，門檻 25／25／15 與發光 10）。
+3. **W12 拒絕碼補齊**（`tests/logic.js`）：重疊 → 1、出界 → 2、支撐不足 → 4 各自在產生它的那次
+   `paste` 之後立刻讀 `BP.info().fail`，不再只看最後一次。
+
+### 7.2 WP2 R15 粒子池（煙、火花、餘燼）
+
+- 新模組 `src/particle.js`：固定 **1024** 個 slot（`Float32Array` SoA + `Int32Array` free list），
+  開機一次分配；`emit → update → write` 三步全包在 `HOT-BEGIN/HOT-END` 裡（`tools/hotscan.js`
+  掃到 5 區 579 行、0 命中）。
+- 發射只看 `PRODUCING` 旗標與機器種類（熔爐冒煙、鍛造機噴火花／餘燼、反應爐飄熱屑），
+  所以 **CPU 模擬的確定性完全不受影響**；時間基准是 `gameT`，`__aether.freeze` 時粒子跟著凍結。
+- 渲染是 scene pass 內**一次** `drawIndexed`（新 part `PUFF`，重用 billboarding 的 `vsParts`），
+  每幀 draw 從 18 → **19**（上限 30）；池滿（1022 存活）或池空都是同一條 draw。
+- 測試兩條（`tests/browser.js`）：機器運轉 2.5 s 後 70/1024 存活；把發射率拉到 6000/s 讓池滿並拒發
+  667 顆，然後發射歸零**照門檻實等 60 s** → 0 存活、1024 個 slot 全數回到 free list。
+
+### 7.3 WP3 開局選單（選關＋世界種子）
+
+- `HUD.menu()` 在開機時建好（標題、三顆關卡鈕、`world seed` 輸入框、操作提示），開／關只是換
+  `class`，不新建節點 → Z05 計數器照常涵蓋（實測 42 節點、最壞節點 4 次/秒）。
+- 行為：以 `file://` 直接開檔 → 選單開著（世界已經在跑）；點關卡或按 `1/2/3` 載入該關並關閉；
+  `Enter`/`Escape` 關閉、`H` 開或關；在種子欄打字按 `Enter` 用新種子重建同一關
+  （`LV.loadLevel(sim, n, seed)` 多一個可選種子，`seedOf()` 把文字折疊成一個種子）。
+  測試用的 URL（帶 `?scene=`）預設不開選單，畫面量測才不會被卡片擋住；`?menu=0` 可強制關。
+- `tests/hud.js` 新增兩條：選單開機可見（214 px 高、3 顆關卡鈕、有輸入框），點第 3 顆 →
+  `level 3`、標題 `Level 3 - Cool and Throughput`、選單關閉；種子打 `m6 probe` → 同一關但島殼
+  hash 從 `2005941536` 換成 `104873344`，`H` 能把選單叫回來。
+
+### 7.4 WP4 GPU timestamp 與 P 組量測
+
+- `gpu.js`：`requiredFeatures` 收 `timestamp-query` 與（存在的話）
+  `chromium-experimental-timestamp-query-inside-passes`；`render.js` 在 shadow pass 起頭蓋第 0 個
+  章、在 composite 結束前蓋第 1 個章，`resolveQuerySet` → `copyBufferToBuffer` → 3 幀後 `mapAsync`
+  讀回，**16 組環形 slot**，讀不到的幀跳過不阻塞。
+  只有 `?ts=1`（或 `__aether.gpu.setTimestamp(1)`）才啟動，所以 R／G／W／Z／K 群組的行為完全不變
+  （`gpu.ts = null` 時儀表板寫 `off (open with ?ts=1)`，瀏覽器連 feature 都沒有時寫 `not supported`）。
+  讀回計數走 `gpu.ts.*`，不餵 G04 的 `device.mapCalls`。
+- `tests/perf.js`（新，`npm run test:perf`）：1920×1200、`?scene=pressure&ts=1`、
+  `--disable-gpu-vsync --disable-frame-rate-limit`，warm-up 30 s 丟棄 → 3 × 60 s，逐幀寫
+  `_perf/runN.csv`（`frame,cpuMs,gpuMs,gapMs` ＋每 5 s 一行 `# sample` 給 P07/P08），
+  百分位先逐 run 再取三次中位數；`--vsync` 走 P06、`--runs=N --seconds=N` 快速試。
+  **不在 `npm test` 裡**，量測時不跑別的重活。
+- 壓力場景補到 P07：`buildPressure()` 的機架改到 z = 4（留兩個洞：不蓋住瓶頸熔爐、不把泉水支網
+  併掉），北端補一排鍛造機，warm 從 2400 提到 3300 tick。結果 items 2946（最差取樣）、管格 302、
+  機器 155（原本 31）、後處理全開；R04 那侧是 2477 items／5569 parts／nets 2／19 draw。
+
+### 7.5 M6 驗證（實際跑過的指令與輸出）
+
+| 指令 | 結果 |
+|---|---|
+| `node tools/build.js` | raw 323,863 B（gzip 99,345 B）、min 167,834 B（min+gzip 60,002 B） |
+| `npm test`（`node tests/verify.js`） | **122/122**（含 `the version string follows the milestone`、W12 拒絕碼 1／2／4、hotscan 0 命中） |
+| `node tests/verify.js --full`（乾淨副本，連跑 3 次） | **172/172 / 172/172 / 172/172**，R08 三條每次都綠、數字完全一致（近環 2.47×、中環 1.67×、遠環 1.15×、全圖 159.3→160.1、錨點離投影 16 px），每次約 211 s |
+| `node tests/browser.js` | 22/22（R15 兩條在內） |
+| `node tests/hud.js` | 18/18（含建造列幾何、狀態列、資源格、開局選單與種子欄） |
+| `node tests/perf.js` | **7/7**：P01 讀回 100.0%、P02 3×60.3 s（13,848／13,828／13,869 幀）、P03 4.20 ms、P04 9.00 ms、P05 10.60 ms（最差單幀 41.80 ms）、P07 最差取樣 items 2946／pipes 302／machines 155／後處理全開、P08 30.01 ticks/s 與 0 追丟 |
+| `node tests/perf.js --vsync` | **1/1**：P06 幀間距穩在 5.60 ms（≈179–180 Hz）、掉幀 0.000%、最壞 p99 5.70 ms（上限 8.4 ms） |
+| `node tools/hotscan.js`｜`node tools/check.js` | 5 區 579 行 0 命中｜全綠（含 S01–S03） |
+| `node tools/shots.js` | `_shots/m6-l1.jpg`、`_shots/m6-l3.jpg`（960×600、`deviceScaleFactor 0.75`；重疊 0 px、截斷 0 顆、無 page error） |
+
+### 7.6 M6 踩到的坑（值得寫進最終報告）
+
+- **量測要自己建場景**：R08 的教訓是「取全圖最大差當錨點」會隨前面的測試改了什麼而飄。改成
+  自己釘狀態、自己找幾何、再把錨點限制在投影附近，並將「找到對的東西」寫成一條斷言之後，
+  三次乾淨副本的數字連小數點都一樣。
+- **Chromium 的 timestamp 有兩道門**：`timestamp-query` 要有、pass **內**蓋章還要有
+  `chromium-experimental-timestamp-query-inside-passes`（`--enable-unsafe-webgpu` 才給）。
+  第二道門不存在時只能蓋在 pass 外，而 pass 外的 `writeTimestamp` 量的是 encoder 邊界，不是這一幀。
+- **ring slot 要能自己還**：把結尾那蓋从 `enc.writeTimestamp`（encoder 層）搬到 `d.inner`（最後一個
+  pass 內）之後，「起頭蓋了、結尾沒蓋到」的 slot 必須主動 `state = 0` 還回去，否則環形 buffer 會卡死、
+  讀回率掉到 0。
+- **`__aether.frames` 在 device lost 之後仍會繼續增加**：画面全黑但計數器照跑，所以「畫面有沒有東西」
+  要用截圖的亮度總和判斷，不能看幀數（這次就是靠 `_scratch/pipprobe.js` 量的 mean 5.98 vs 0 找到
+  「WGSL 裡寫了不存在的 `?:`」）。
+- **文件與註解會被自己的掃描規則咬**：`tools/check.js` 與 `verify.js` 用 `\bthree\b` 掃整個交付檔
+  （註解也算），寫註解用到 "three"／"adapter" 這類字要避開或改寫。
+- **補壓力內容會動到既有瓶頸**：機架的管一蓋到 z = 3 就壓住瓶頸熔爐（items 從 2451 掉到 245 以下），
+  也可能把第三條泉水支網併進 water（nets 3 → 2）。門檻是 nets ≥ 2，所以留在 2 並在 acceptance 註明。
+
+### 7.7 M6 尚未做／取捨（老實寫）
+
+- **P 組是在 Microsoft Edge 158.0.4370.61 量的**：本機沒有安裝 Chrome（`tools/cdp.js` 的候選清單
+  因此以 Edge 優先）。同世代 Chromium 引擎，換 Chrome 只要設 `BROWSER` 環境變數重跑 `tests/perf.js`。
+- 音效仍需**人工開瀏覽器聽一次**（Z06 驗的是節點圖與共用 pool，音質不在自動驗收裡）。
+- 藍圖沒有「槽」、倒帶沒有時間軸 UI（不在 M6 範圍）。
+- 粒子只有視覺：不参与物流／熱模型，所以倒帶與存檔都不用在狀態裡帶它。
+- 儀表板的 `gpu frame` 需要 `?ts=1` 才有數字（每 4 幀取一樣本，避免 mapAsync 變成每幀的工作）。
+- `docs/report.md` 已寫（§8），但 P 組若要换機台重跑，報告裡的範圍要一起更新。
+
+## 8. 接手必讀
 
 - **命令是唯一的世界修改入口**（M4 起）：`main.js` 只 `pushCommand`，`applyCommand` 是唯一真的動
   狀態的地方。M5 的任務、M6 的選單都要走這條路，否則那一類操作不會被倒帶、也不會進日誌。
