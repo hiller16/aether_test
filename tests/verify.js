@@ -217,6 +217,9 @@ function allocChecks() {
   if (fs.existsSync(path.join(ROOT, 'tests', 'levels.js'))) {
     require('./levels.js').run(add);
   }
+  if (fs.existsSync(path.join(ROOT, 'tests', 'script.js'))) {
+    require('./script.js').run(add);
+  }
   if (WANT_BROWSER && fs.existsSync(path.join(ROOT, 'tests', 'browser.js'))) {
     await require('./browser.js').run(add, { out: path.join(ROOT, '_test') });
   }

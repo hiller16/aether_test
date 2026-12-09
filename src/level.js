@@ -31,7 +31,7 @@
       extra: [],
       shape: [[5, 8, 22, 14, 3]],
       veins: [[7, 10], [7, 16]],
-      geysers: [], springs: [[13, 20]],
+      geysers: [[13, 20]], springs: [],
       portal: [23, 10, 3], portalRot: 0,
       cam: { tx: 14, ty: 14, tz: 3, dist: 30, yaw: 126, pitch: 32 }
     },
@@ -44,7 +44,7 @@
       extra: [],
       shape: [[4, 6, 24, 20, 3], [15, 6, 3, 20, 4], [8, 24, 12, 4, 3]],
       veins: [[6, 9], [6, 18], [21, 13]],
-      geysers: [[11, 12], [20, 8]], springs: [[20, 20]],
+      geysers: [[22, 10], [11, 12]], springs: [[19, 14]],
       portal: [24, 16, 3], portalRot: 3,
       cam: { tx: 15, ty: 15, tz: 3, dist: 36, yaw: 126, pitch: 38 }
     },
@@ -58,7 +58,7 @@
         '30 cores/min over a rolling 20 s window, held for 20 s'],
       shape: [[4, 5, 24, 22, 3], [10, 10, 14, 12, 4]],
       veins: [[6, 8], [6, 18], [20, 8], [20, 20]],
-      geysers: [[12, 7], [21, 12]], springs: [[25, 22], [7, 25]],
+      geysers: [[12, 8], [13, 22]], springs: [[9, 15], [24, 20]],
       portal: [22, 14, 4], portalRot: 0,
       cam: { tx: 15, ty: 15, tz: 4, dist: 40, yaw: 126, pitch: 42 }
     }];
