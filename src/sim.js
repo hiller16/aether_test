@@ -31,7 +31,7 @@
     const sim = {
       s: s, seed: seed | 0, tick: 0, rng: (seed | 0) || 1,
       passesLast: 0, passesMax: 0, solverGapMax: 0, solverGapLast: 0,
-      kfHead: -1, kfCount: 0, cmdWrite: 0, cmdFirst: 0,
+      kfHead: -1, kfCount: 0, cmdWrite: 0, cmdFirst: 0, cmdTail: 0, forked: 0,
       views: [], kfViews: [],
       hash: 0, reactorCell: -1, portalCell: -1, rebuilds: 0, ticksDone: 0
     };
@@ -43,19 +43,28 @@
     buildSlotViews(sim);
     G.rebuildTopology(s);
     sim.hash = stateHash(sim);
+    saveKeyframe(sim);                         // tick 0: the earliest state a rewind can reach
     return sim;
   }
 
   // ------------------------------------------------------------ commands ------
   function journalRoom(sim) { return sim.cmdWrite < L.CMD_JOURNAL; }
 
+  // A command issued after a rewind forks the timeline: whatever was recorded further ahead is
+  // discarded first (plan 9.1, no branch history), so the journal stays sorted by tick and the
+  // drain loop can never get stuck behind an entry from the future it threw away.
   function pushCommand(sim, type, cell, arg) {
     if (!journalRoom(sim)) return 0;
+    if (sim.forked) { sim.cmdWrite = sim.cmdFirst; sim.cmdTail = sim.cmdFirst; sim.forked = 0; }
     const i = sim.cmdWrite++;
+    if (sim.cmdWrite > sim.cmdTail) sim.cmdTail = sim.cmdWrite;
     sim.s.cmdType[i] = type; sim.s.cmdArg0[i] = cell; sim.s.cmdArg1[i] = arg;
     sim.s.cmdTick[i] = sim.tick + 1;
     return 1;
   }
+
+  // Commands recorded so far, applied or not (W01 compares this with what the player did).
+  function journalLength(sim) { return sim.cmdWrite; }
 
   // Commands are applied by their journal tick, so live play and a replay apply exactly the
   // same sequence. Returns the number of commands applied.
@@ -628,6 +637,74 @@
     return sim.tick - startTick;
   }
 
+  // ---- rewind (plan 9.1) -------------------------------------------------------
+  // Unlike replayTo this keeps every journal entry: rewinding must be able to walk forward
+  // again and meet the same commands at the same ticks (W04). The future entries are dropped
+  // only when a new command is issued after the rewind, which is the fork (W13).
+  // Returns the number of ticks replayed, or -1 when no keyframe reaches the target.
+  function rewindTo(sim, target) {
+    const slot = findKeyframe(sim, target);
+    if (slot < 0) return -1;
+    const startTick = sim.kfViews[slot].meta[0];
+    if (target > startTick + L.KF_INTERVAL) return -1;   // never replay more than one window
+    loadKeyframe(sim, slot);
+    sim.cmdWrite = sim.cmdTail;
+    sim.forked = 1;
+    while (sim.tick < target) stepRaw(sim);
+    return sim.tick - startTick;
+  }
+
+  // The tick a rewind may not pass: the rewind window, but never older than the oldest
+  // keyframe still in the ring (KF_DEPTH x KF_INTERVAL = 960 > REWIND_TICKS = 900).
+  function rewindFloor(sim) {
+    let oldest = sim.tick;
+    for (let i = 0; i < sim.kfCount; i++) {
+      const slot = (sim.kfHead - i + L.KF_DEPTH) % L.KF_DEPTH;
+      const t = sim.kfViews[slot].meta[0];
+      if (t < oldest) oldest = t;
+    }
+    const back = sim.tick - L.REWIND_TICKS;
+    return back > oldest ? back : oldest;
+  }
+
+  // Drop the newest command and put the world back to the tick just before it (W01). Repeating
+  // it until the journal is empty walks all the way back to tick 0, because undoing the first
+  // command of a timeline returns the moment the world was created.
+  function undoLast(sim) {
+    if (sim.cmdWrite <= 0) return 0;
+    const i = sim.cmdWrite - 1;
+    const t = i > 0 ? sim.s.cmdTick[i] - 1 : 0;
+    sim.cmdWrite = i;
+    sim.cmdTail = i;
+    return rewindTo(sim, t) >= 0 ? 1 : 0;
+  }
+
+  // ---- scripted runs (cross environment determinism, W03) ----------------------
+  // Data driven so Node and the page execute the same table instead of two hand written
+  // scripts. Each op is [tick, what, x, y, z, arg, arg2]; terrain ops happen before the tick,
+  // a BUILD/REMOVE becomes a journal entry with the same tick, exactly like a click would.
+  const OP = { FLATTEN: 1, TAG: 2, BUILD: 3, REMOVE: 4 };
+
+  function runOps(seed, ops, ticks) {
+    const sim = create(seed);
+    for (let t = 1; t <= ticks; t++) {
+      let terrain = 0;
+      for (let i = 0; i < ops.length; i++) {
+        const o = ops[i];
+        if (o[0] !== t) continue;
+        const what = o[1], x = o[2], y = o[3], z = o[4], arg = o[5], arg2 = o[6];
+        if (what === OP.FLATTEN) { G.flatten(sim.s, x, y, arg, arg2, z); terrain = 1; }
+        else if (what === OP.TAG) { sim.s.terrainTag[y * L.GRID_X + x] = arg; terrain = 1; }
+        else if (what === OP.BUILD) pushCommand(sim, CMD.BUILD, D.cellOf(x, y, z), (arg2 << 4) | arg);
+        else if (what === OP.REMOVE) pushCommand(sim, CMD.REMOVE, D.cellOf(x, y, z), 0);
+      }
+      if (terrain) G.rebuildTopology(sim.s);
+      step(sim);
+    }
+    sim.hash = stateHash(sim);
+    return sim;
+  }
+
   // --------------------------------------------------------------- hashing -----
   // FNV-1a over every state byte, then the tick and the rng: the whole game state.
   function stateHash(sim) {
@@ -661,14 +738,16 @@
   }
 
   AF.SIM = {
-    CMD: CMD, FLAG: FLAG, LIFT_PERIOD: LIFT_PERIOD, PIPE_FULL: PIPE_FULL,
+    CMD: CMD, FLAG: FLAG, OP: OP, LIFT_PERIOD: LIFT_PERIOD, PIPE_FULL: PIPE_FULL,
     create: create, step: step, stepRaw: stepRaw, build: build, remove: remove,
     pushCommand: pushCommand, drainCommands: drainCommands, applyCommand: applyCommand,
     advanceItems: advanceItems, solveFluid: solveFluid, runMachines: runMachines,
     updateHeat: updateHeat, stateHash: stateHash, countItems: countItems,
     saveKeyframe: saveKeyframe, loadKeyframe: loadKeyframe, replayTo: replayTo,
     findKeyframe: findKeyframe, pushRear: pushRear, speedT: speedT, frontDist: frontDist,
-    buildSlotViews: buildSlotViews, mergerTurn: mergerTurn
+    buildSlotViews: buildSlotViews, mergerTurn: mergerTurn,
+    rewindTo: rewindTo, rewindFloor: rewindFloor, undoLast: undoLast,
+    journalLength: journalLength, runOps: runOps
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = AF.SIM;
 })();

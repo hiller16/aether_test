@@ -762,6 +762,174 @@ function run(add, AF) {
     add('A26 rebuilding the same cell reaches the same world again',
       world(sim) === built, built + ' vs ' + world(sim));
   }
+
+  // ==========================================================================
+  // W group: the command journal, the rewind and the blueprint (plan 9.1).
+  //
+  // Everything here is issued through the journal, the only path the browser uses as well: a
+  // click records a command that is applied at the next tick. That is what makes a rewind able
+  // to walk forward again and meet the same commands at the same ticks.
+  // ==========================================================================
+  const cB = (sim, x, y, z, kind, rot) =>
+    S.pushCommand(sim, S.CMD.BUILD, cell(x, y, z), (((rot | 0) << 4) | (kind & 15)));
+  const cR = (sim, x, y, z) => S.pushCommand(sim, S.CMD.REMOVE, cell(x, y, z), 0);
+  const runTo = (sim, t) => { while (sim.tick < t) S.step(sim); };
+  // A flat 24 x 12 bench at z = 2, far from the generated terrain so nothing else can interfere.
+  const bench = (seed) => { const sim = mk(seed); flat(sim, 2, 8, 24, 12, 2); return sim; };
+  // mine -> belt -> furnace -> belt -> forge, cooled by a water pump under the furnace and an
+  // aether geyser pump under the forge: items, fluid and heat all move, which is what W08 needs.
+  function factory(sim) {
+    tag(sim, 4, 10, TAG.VEIN); tag(sim, 7, 11, TAG.SPRING); tag(sim, 10, 11, TAG.GEYSER);
+    cB(sim, 4, 10, 2, K.MINE, 0);
+    cB(sim, 5, 10, 2, K.BELT, 0); cB(sim, 6, 10, 2, K.BELT, 0);
+    cB(sim, 7, 10, 2, K.FURNACE, 0);
+    cB(sim, 8, 10, 2, K.BELT, 0); cB(sim, 9, 10, 2, K.BELT, 0);
+    cB(sim, 10, 10, 2, K.FORGE, 0);
+    cB(sim, 7, 11, 2, K.PUMP, 0); cB(sim, 10, 11, 2, K.PUMP, 0);
+  }
+  // FNV-1a over one array's bytes: the sub-hash W08 compares.
+  function partHash(arr) {
+    const b = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < b.length; i++) { h = (h ^ b[i]) >>> 0; h = Math.imul(h, 16777619) >>> 0; }
+    return h >>> 0;
+  }
+
+  // ---- W01 the journal holds what was issued, and undo empties it --------------
+  {
+    const sim = bench(71);
+    const h0 = S.stateHash(sim);
+    runTo(sim, 60);
+    cB(sim, 4, 10, 2, K.BELT, 0); cB(sim, 5, 10, 2, K.BELT, 0);
+    runTo(sim, 90);
+    cB(sim, 6, 10, 2, K.FURNACE, 0);
+    runTo(sim, 120);
+    cR(sim, 5, 10, 2);
+    runTo(sim, 150);
+    add('W01 the journal records build and remove with their ticks',
+      S.journalLength(sim) === 4 && sim.s.cmdType[0] === S.CMD.BUILD &&
+      sim.s.cmdType[3] === S.CMD.REMOVE && sim.s.cmdTick[0] === 61 && sim.s.cmdTick[3] === 121,
+      'journal ' + S.journalLength(sim) + ' entries, ticks ' + sim.s.cmdTick[0] + '/' +
+      sim.s.cmdTick[3] + ' at tick ' + sim.tick);
+    let undone = 0;
+    while (S.undoLast(sim) && undone < 8) undone++;
+    add('W01 undoing every command in reverse order returns the initial hash',
+      undone === 4 && S.journalLength(sim) === 0 && sim.tick === 0 && S.stateHash(sim) === h0,
+      undone + ' undos, tick ' + sim.tick + ', hash ' + S.stateHash(sim) + ' want ' + h0);
+  }
+
+  // ---- W04 rewind and replay without new input --------------------------------
+  {
+    const base = bench(83); factory(base); runTo(base, 600);
+    const h600 = S.stateHash(base);
+    const sim = bench(83); factory(sim); runTo(sim, 600);
+    const replayed = S.rewindTo(sim, 300);
+    const at300 = sim.tick;
+    runTo(sim, 600);
+    add('W04 rewinding to 300 and replaying with no input reaches the 600 tick baseline',
+      replayed >= 0 && at300 === 300 && S.stateHash(sim) === h600,
+      'replayed ' + replayed + ' ticks from the keyframe, hash ' + S.stateHash(sim) +
+      ' want ' + h600);
+  }
+
+  // ---- W05 a rewind covers builds and removals --------------------------------
+  {
+    // Built at 200, three of them removed at 400, so a rewind to 300 has to show all eight.
+    const rig = (sim) => {
+      runTo(sim, 199);
+      for (let x = 12; x <= 19; x++) cB(sim, x, 16, 2, K.BELT, 0);
+      runTo(sim, 399);
+      for (let x = 14; x <= 16; x++) cR(sim, x, 16, 2);
+    };
+    const stripAt = (sim) => {
+      let n = 0;
+      for (let x = 12; x <= 19; x++) if ((sim.s.cellKind[cell(x, 16, 2)] & 15) !== 0) n++;
+      return n;
+    };
+    const base = bench(89); rig(base); runTo(base, 700);
+    const h700base = S.stateHash(base);
+    const sim = bench(89); rig(sim);
+    runTo(sim, 420);
+    const at420 = stripAt(sim);                       // the three removals have happened
+    const replayed = S.rewindTo(sim, 300);
+    const at300 = stripAt(sim);
+    runTo(sim, 700);
+    add('W05 rewinding to 300 brings the three removed belts back',
+      replayed >= 0 && at420 === 5 && at300 === 8,
+      '8 built at 200, ' + at420 + ' standing at 420 (removes came at 400), ' +
+      at300 + ' after the rewind');
+    add('W05 walking on from 300 reaches the 700 tick baseline',
+      S.stateHash(sim) === h700base, S.stateHash(sim) + ' want ' + h700base);
+  }
+
+  // ---- W06 the rewind window is 30 s deep -------------------------------------
+  {
+    const sim = bench(97); factory(sim); runTo(sim, 1500);
+    const floor = S.rewindFloor(sim);
+    // the hold-Z driver of the browser: a few ticks back per frame until the window runs out
+    let frames = 0;
+    while (sim.tick > floor && frames < 600) {
+      const target = sim.tick - 4 > floor ? sim.tick - 4 : floor;
+      if (S.rewindTo(sim, target) < 0) break;
+      frames++;
+    }
+    add('W06 holding Z from t=1500 stops at the far end of the 900 tick window',
+      sim.tick - floor === 0 && 1500 - sim.tick >= 899 && 1500 - sim.tick <= 901,
+      'floor ' + floor + ', stopped at ' + sim.tick + ' after ' + frames +
+      ' frames (back ' + (1500 - sim.tick) + ' ticks)');
+  }
+
+  // ---- W08 fluid and heat are rewound too -------------------------------------
+  {
+    const base = bench(103); factory(base); runTo(base, 600);
+    const flow0 = partHash(base.s.cellFlow), temp0 = partHash(base.s.cellTemp);
+    let flowSum = 0, tempMax = 0;
+    for (let y = 8; y < 20; y++) {
+      for (let x = 2; x < 26; x++) {
+        const c = cell(x, y, 2);
+        flowSum += base.s.cellFlow[c];
+        if (base.s.cellTemp[c] > tempMax) tempMax = base.s.cellTemp[c];
+      }
+    }
+    const forgeT = base.s.cellTemp[cell(10, 10, 2)], furnT = base.s.cellTemp[cell(7, 10, 2)];
+    const sim = bench(103); factory(sim); runTo(sim, 600);
+    S.rewindTo(sim, 300);
+    runTo(sim, 600);
+    add('W08 cellFlow is bit identical after a rewind to 300 and a replay to 600',
+      partHash(sim.s.cellFlow) === flow0 && flowSum > 0,
+      partHash(sim.s.cellFlow) + ' want ' + flow0 + ', ' + flowSum.toFixed(1) + ' u/s on the bench');
+    add('W08 cellTemp is bit identical, over a bench with a real forge and furnace gradient',
+      partHash(sim.s.cellTemp) === temp0 && forgeT > D.AMB + 2 && furnT > D.AMB + 2 &&
+      tempMax > D.AMB + 4,
+      partHash(sim.s.cellTemp) + ' want ' + temp0 + ', forge ' + forgeT.toFixed(1) +
+      ' C, furnace ' + furnT.toFixed(1) + ' C, hottest ' + tempMax.toFixed(1) +
+      ' C, ambient ' + D.AMB);
+  }
+
+  // ---- W13 forking after a rewind stays deterministic -------------------------
+  {
+    // The same world twice: one runs the original sequence, the other rewinds to 300 and issues
+    // three different builds, which throw everything recorded after 300 away.
+    const ops = [];
+    for (let x = 12; x <= 16; x++) ops.push([1, S.OP.BUILD, x, 12, 2, K.BELT, 0]);
+    ops.push([120, S.OP.BUILD, 17, 12, 2, K.FURNACE, 0]);
+    ops.push([210, S.OP.BUILD, 18, 12, 2, K.BELT, 0]);
+    ops.push([330, S.OP.REMOVE, 13, 12, 2, 0, 0]);
+    ops.push([420, S.OP.BUILD, 19, 12, 2, K.BELT, 0]);
+    const fork = ops.slice(0, 8);                     // everything up to and including tick 210
+    fork.push([301, S.OP.BUILD, 20, 12, 2, K.PIPE, 0]);
+    fork.push([301, S.OP.BUILD, 21, 12, 2, K.PIPE, 0]);
+    fork.push([302, S.OP.BUILD, 22, 12, 2, K.PIPE, 0]);
+    const straight = S.runOps(113, fork, 600);
+    const sim = S.runOps(113, ops, 400);
+    S.rewindTo(sim, 300);
+    cB(sim, 20, 12, 2, K.PIPE, 0); cB(sim, 21, 12, 2, K.PIPE, 0); cB(sim, 22, 12, 2, K.PIPE, 0);
+    runTo(sim, 600);
+    add('W13 three builds issued after a rewind match a fresh run of the new sequence',
+      sim.s.cmdWrite === straight.s.cmdWrite && S.stateHash(sim) === S.stateHash(straight),
+      'journal ' + sim.s.cmdWrite + ' vs ' + straight.s.cmdWrite + ', hash ' +
+      S.stateHash(sim) + ' want ' + S.stateHash(straight));
+  }
 }
 
 if (require.main === module) {
