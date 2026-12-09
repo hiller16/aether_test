@@ -33,6 +33,51 @@
     return c;
   }
 
+  // Z07: the calls a frame has to make anyway. Each one sits on a short whitelist, so the WebGPU
+  // traffic of a frame is a measured number rather than an excuse. Anything else that creates an
+  // object has to show up in device.counters (Z04) and stop once the world is warm.
+  function makeCalls() {
+    const c = { frame: 0, frames: 0, min: 0, max: 0, total: 0, byName: {} };
+    c.hit = function (name) {
+      c.frame++;
+      c.total++;
+      c.byName[name] = (c.byName[name] || 0) + 1;
+    };
+    c.close = function () {
+      c.frames++;
+      if (c.min === 0 || c.frame < c.min) c.min = c.frame;
+      if (c.frame > c.max) c.max = c.frame;
+      c.frame = 0;
+    };
+    c.reset = function () {
+      c.total = 0; c.frames = 0; c.min = 0; c.max = 0; c.frame = 0;
+      for (const k in c.byName) delete c.byName[k];
+    };
+    return c;
+  }
+
+  // The two pass openers live on the encoder prototype, so they are patched once for the page
+  // instead of wrapping every encoder the frame builds.
+  function wrapCalls(device, ctx, calls) {
+    const hit = function (name) { calls.hit(name); };
+    const on = (obj, name) => {
+      if (!obj || typeof obj[name] !== 'function') return;
+      const orig = obj[name].bind(obj);
+      obj[name] = function () { hit(name); return orig.apply(null, arguments); };
+    };
+    on(device, 'createCommandEncoder');
+    on(device.queue, 'submit');
+    on(device.queue, 'writeBuffer');
+    on(ctx, 'getCurrentTexture');
+    const P = globalThis.GPUCommandEncoder;
+    if (P && P.prototype && !P.prototype.callsCounted) {
+      P.prototype.callsCounted = 1;
+      const rp = P.prototype.beginRenderPass, cp = P.prototype.beginComputePass;
+      P.prototype.beginRenderPass = function (desc) { hit('beginRenderPass'); return rp.call(this, desc); };
+      P.prototype.beginComputePass = function (desc) { hit('beginComputePass'); return cp.call(this, desc); };
+    }
+  }
+
   function shader(name) {
     return AF.SHADERS.common + '\n' + AF.SHADERS[name];
   }
@@ -93,7 +138,9 @@
     const ctx = canvas.getContext('webgpu');
     const format = navigator.gpu.getPreferredCanvasFormat();
     ctx.configure({ device: device, format: format, alphaMode: 'opaque' });
-    const gpu = { device: device, adapter: adapter, ctx: ctx, format: format, info: info, draws: makeCounter(), errors: [] };
+    const gpu = { device: device, adapter: adapter, ctx: ctx, format: format, info: info,
+      draws: makeCounter(), calls: makeCalls(), errors: [] };
+    wrapCalls(device, ctx, gpu.calls);
     device.onuncapturederror = (e) => {
       if (gpu.errors.length < 8) gpu.errors.push((e.error && e.error.message) || String(e));
     };

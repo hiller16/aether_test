@@ -203,6 +203,31 @@ async function run(add, opts) {
       (s3.hits - s2.hits) + ' hit for one latch within 420 ms, ' +
       (s3.created - s2.created) + ' node created, ' + s3.drops + ' refused in total');
 
+    // ---- S06 double clicking the file lands in level 1 -----------------------------
+    // The same page with nothing in the address bar: no scene, no level, no test hook called.
+    const s6At = Date.now();
+    await b.open(PAGE, 2500);
+    await b.waitFor("__aether && __aether.gpu === 'ok' && __aether.level === 1", 10000);
+    const s6Ready = Date.now() - s6At;
+    await b.waitFor('__aether.frames > 4', 10000);
+    const s6 = JSON.parse(await js('JSON.stringify((function () {'
+      + ' var s = __aether.debug.sim.s, L = AF.LAYOUT, D = AF.DEFS;'
+      + ' var v = AF.LEVEL.LEVELS[1].veins[0];'
+      + ' var z = s.terrainH[v[1] * L.GRID_X + v[0]];'
+      + ' var n0 = s.listCount[2];'
+      + ' var put = __aether.buildAt(D.cellOf(v[0], v[1], z), D.K.MINE, 0);'
+      + ' return { scene: __aether.scene, level: __aether.level, goal: __aether.levelInfo().goal,'
+      + ' before: n0, put: put, at: v[0] + "," + v[1] + "," + z }; })());'));
+    await cdp.sleep(600);
+    s6.after = Number(await js('String(__aether.debug.sim.s.listCount[2])'));
+    s6.tick = Number(await js('String(__aether.tick)'));
+    add('S06 opening the file plays level 1 inside 10 s and the world takes a building',
+      s6Ready <= 10000 && s6.scene === 'level 1' && s6.level === 1 && s6.put === 1 &&
+      s6.after > s6.before && s6.tick > 4 && s6.goal.length > 0,
+      'ready in ' + s6Ready + ' ms (ceiling 10000), scene "' + s6.scene + '", goal "' +
+      s6.goal.slice(0, 34) + '...", miner on the vein at ' + s6.at + ' took ' + s6.put +
+      ', buildings ' + s6.before + ' -> ' + s6.after + ' at tick ' + s6.tick);
+
     const errs = b.pageErrors.concat(b.consoleErrors || []);
     add('interface group finished with no page errors', errs.length === 0,
       errs.length + ' errors');

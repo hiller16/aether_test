@@ -593,10 +593,18 @@
       api.adapter = gpu.info ? (gpu.info.device || gpu.info.description || '') : '';
       sim = AF.SIM.create(20261208);
       // A scene is picked once at boot from the URL; nothing else may read location at runtime.
-      const scene = typeof location !== 'undefined' && location.search.indexOf('pressure') >= 0
-        ? 'pressure' : 'showcase';
-      if (scene === 'pressure') buildPressure(sim); else buildShowcase(sim);
-      api.scene = scene;
+      // Double clicking the file starts a game (S06): the level scene is the default, and the two
+      // worlds the rendering measurements are built on stay reachable through ?scene=.
+      const query = typeof location !== 'undefined' ? location.search : '';
+      const scene = query.indexOf('pressure') >= 0 ? 'pressure'
+        : (query.indexOf('showcase') >= 0 ? 'showcase' : 'level');
+      // ?level=2 and ?level=3 pick another level; anything else is the tutorial one.
+      const levelNo = query.indexOf('level=') >= 0 ? Number(query.split('level=')[1].charAt(0)) : 1;
+      api.scene = scene === 'level' ? 'level ' + levelNo : scene;
+      if (scene === 'pressure') buildPressure(sim);
+      else if (scene === 'showcase') buildShowcase(sim);
+      // The level goes in before the assets: the island shell is baked from the terrain it shapes.
+      else { LV.loadLevel(sim, levelNo); api.level = levelNo; }
       const assets = AF.RENDER.makeAssets(sim);
       AF.GPU.init(gpu, assets);
       ren = AF.RENDER.attach(gpu, sim, assets);
@@ -604,8 +612,16 @@
       cam = AF.CAMERA.create();
       cam.tx = 12; cam.ty = 13; cam.tz = 3.4; cam.dist = 30; cam.yaw = 126; cam.pitch = 32;
       if (scene === 'pressure') { cam.tx = 16; cam.ty = 15; cam.tz = 3; cam.dist = 44; cam.pitch = 54; }
-      // warm the world up so the first rendered frame is already a running factory
-      const warm = scene === 'pressure' ? 2400 : 600;
+      else if (scene === 'level') {
+        const lv = LV.current(sim);
+        cam.tx = lv.cam.tx; cam.ty = lv.cam.ty; cam.tz = lv.cam.tz;
+        cam.dist = lv.cam.dist; cam.yaw = lv.cam.yaw; cam.pitch = lv.cam.pitch;
+      }
+      cam.sTx = cam.tx; cam.sTy = cam.ty; cam.sYaw = cam.yaw; cam.sPitch = cam.pitch;
+      cam.sDist = cam.dist;
+      // warm the world up so the first rendered frame is already a running factory; a level starts
+      // at tick 0 because its own script is what builds it
+      const warm = scene === 'pressure' ? 2400 : (scene === 'showcase' ? 600 : 0);
       for (let i = 0; i < warm; i++) AF.SIM.step(sim);
       bindInput();
       // The interface exists once the world does: every node it will ever own is made here.

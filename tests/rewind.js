@@ -36,7 +36,7 @@ async function run(add, opts) {
   });
   const js = (s) => b.eval(s);
   try {
-    await b.open(path.resolve(ROOT, 'dist', 'index.html'), 2500);
+    await b.open(path.resolve(ROOT, 'dist', 'index.html') + '?scene=showcase', 2500);
     await b.waitFor("__aether && __aether.gpu === 'ok'", 40000);
     await b.waitFor('__aether.frames > 120', 60000);
 

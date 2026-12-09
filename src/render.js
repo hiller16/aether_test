@@ -457,6 +457,7 @@
     device.queue.submit([enc.finish()]);
     d.close();
     AF.FIELD.frameClose(gpu.field);
+    gpu.calls.close();                  // one frame of the Z07 whitelist ledger
     r.drawsLast = d.frame;
   }
 

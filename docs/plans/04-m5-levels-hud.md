@@ -108,6 +108,8 @@ L2 seed 2／3 脈／2 噴口／1 泉／12 core／420 s；L3 seed 3／4 脈／2 �
 
 ## 工作包與順序
 
+五個工作包都已完成（實測數字與踩坑見 `docs/progress.md` §6）；下表是最初的分工與驗收條件。
+
 | # | 工作包 | 檔案 | 驗收 |
 |---|---|---|---|
 | WP1 | `src/level.js`：三關資料、`loadLevel`、`sample`（進度／峰值／滾動窗口）、`statsOf`；`layout.js` 加視窗緩衝 | `src/level.js`、`src/layout.js`、`src/manifest.json`、`src/sim.js`（`level`/`winTick` 欄位） | 新 `tests/levels.js`：目標計數與旗標、K06 的進度單調、峰值溫度；`--full` 不退步 |

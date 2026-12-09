@@ -111,7 +111,7 @@
 | Z04 | GPU 物件不重建 | `node tests/verify.js --full` | 包膜 `device.create*`（buffer／texture／sampler／bindGroup／renderPipeline／computePipeline／shaderModule）計數，取第 100 幀前後兩張快照 | 全部 = 0（實測 frame 188→640 全部計數不變；開機共 buffer 17、texture 16、sampler 2、bindGroup 12、renderPipeline 17、computePipeline 3、shaderModule 33） |
 | Z05 | HUD 更新節流 | `node tests/verify.js --full` | DOM textContent 寫入次數計數器（每秒） | ≤ 4 次/秒/節點（實測 42 個節點、1081 幀內最壞節點 4 次/秒、總寫入 62 次；HUD 時鐘 `HUD_PERIOD = 250` ms） |
 | Z06 | 音效節點复用 | `node tests/verify.js --full` | 開機建好節點圖，播放期間新建 AudioNode 計數 | ≤ 8 個/秒，且不超過 voice pool（實測開機建好 34 個節點、播放 4.0 s 期間**新建 0 個 = 0.00/秒**；pool 固定 8：12 連發取 8 拒 4、1.5 s 後全數回收可再用；過關和過熱各自發 1 次也未新建節點） |
-| Z07 | WebGPU 必配呼叫白名單 | `node tests/verify.js --full` | 每幀新物件只來自白名單呼叫；其他 create* 為 0，合計有上界 | 每幀白名單呼叫 ≤ 40、其他 create* = 0 |
+| Z07 | WebGPU 必配呼叫白名單 | `node tests/verify.js --full` | 每幀新物件只來自白名單呼叫；其他 create* 為 0，合計有上界 | 每幀白名單呼叫 ≤ 40、其他 create* = 0（實測 452 幀平均 **22.2 次/幀**：writeBuffer 4.2、createCommandEncoder 1.0、beginComputePass 4.0、beginRenderPass 11.0、getCurrentTexture 1.0、submit 1.0；白名單外 0 項、量測期間 create* 全部不變） |
 
 ## P 效能（Chrome 158、1920×1200、壓力場景）
 
@@ -135,19 +135,19 @@
 | S03 | 檔案大小 | `node tools/check.js` | 回報原始與 gzip 位元組數（Node zlib level 9） | raw ≤ 1500000 B、gzip ≤ 450000 B |
 | S04 | minify 版可執行 | `node tests/verify.js --full` | dist/index.min.html 載入無錯誤並通過 R03、R07、R08 抽驗 | 3 條抽驗全綠、回報 min 與 min+gzip |
 | S05 | 沒有佔位入口 | `node tools/check.js` | 無 TODO/FIXME/not implemented；UI 每個按鈕模擬點擊一次都要有反應 | 無效入口 = 0（實測 `tools/check.js` 三項掃描皆 clean；14 顆按鈕 `.click()` 全部把 `hud.slot()` 切成自己的編號，且每顆的副標都是即時配方文字，例：`up one level`、`3O->2P 2s <90C`、`2P+30A->1C 3s <95C`） |
-| S06 | 雙擊即玩 | `node tests/verify.js --full` | 以 file:// 開啟 10 秒內進入關卡 1、可建造、無錯誤 | 10 s 內 ready 且能放置 1 個建築 |
+| S06 | 雙擊即玩 | `node tests/verify.js --full` | 以 file:// 開啟 10 秒內進入關卡 1、可建造、無錯誤 | 10 s 內 ready 且能放置 1 個建築（實測 **2,535 ms** ready：`scene = "level 1"`、目標文字已顯示、在礦脈格放下一台採礦機（建築 0 → 1）、無 page error。開機預設就是關卡 1，`?level=2`／`?level=3` 換關，`?scene=showcase`／`?scene=pressure` 保留給渲染量測） |
 
 ## K 關卡
 
 | id | 項目 | 指令 | 預期結果 | 門檻 |
 |---|---|---|---|---|
-| K01 | 關卡 1 可破 | `node tests/script.js l1` | 固定操作腳本在時限內送達 20 plate，過關旗標 = 1 | 300 遊戲秒內完成 |
-| K02 | 關卡 2 可破 | `node tests/script.js l2` | 送達 12 core，腳本用到分流器與至少兩個高度層 | 420 遊戲秒內、splitter ≥ 1、層數 ≥ 2 |
-| K03 | 關卡 3 可破 | `node tests/script.js l3` | 40 core + 全程溫度 ≤ 85 °C + 20 秒窗口 ≥ 30 core/min 連續 20 秒 | 600 遊戲秒內三個條件全綠 |
-| K04 | 難度遞增 | `node tests/script.js --naive` | 同一個最憨策略：L1 過、L2 產能不足不過、L3 冷卻不足不過 | 三個結果都如預期（三個斷言） |
+| K01 | 關卡 1 可破 | `node tests/script.js l1` | 固定操作腳本在時限內送達 20 plate，過關旗標 = 1 | 300 遊戲秒內完成（實測 **56.1 遊戲秒**、進度 100%、17 棟建築、峰值 56.3 °C） |
+| K02 | 關卡 2 可破 | `node tests/script.js l2` | 送達 12 core，腳本用到分流器與至少兩個高度層 | 420 遊戲秒內、splitter ≥ 1、層數 ≥ 2（實測 **71.1 遊戲秒**、splitter 1、高度層 2、峰值 45.5 °C） |
+| K03 | 關卡 3 可破 | `node tests/script.js l3` | 40 core + 全程溫度 ≤ 85 °C + 20 秒窗口 ≥ 30 core/min 連續 20 秒 | 600 遊戲秒內三個條件全綠（實測 **92.1 遊戲秒**、反應爐峰值 58.7 °C（鍛造 75.1／熔爐 33.5）、窗口 36.0 core/min、過熱 0 次） |
+| K04 | 難度遞增 | `node tests/script.js --naive` | 同一個最憨策略：L1 過、L2 產能不足不過、L3 冷卻不足不過 | 三個結果都如預期（三個斷言）（實測 L1 56.1 s 過；L2 0/12 core，65 plate＋454 ore 進了傳送門、峰值 90.0 °C 停 1 次；L3 0/40 core，峰值 90.0 °C 停 2 次） |
 | K05 | 教學引導存在 | `node tests/verify.js --full` | 每關第一個目標文字出現在 HUD 並與 level.goal 一致 | 三關都一致（實測三關的 goal.title／goal.text／goal.teach 逐字等於 `level.js`，面板 visibility=visible，教學各 2/2 行） |
-| K06 | 目標進度條單調 | `node tests/script.js l3` | 整個腳本期間進度值不減（倒帶除外），過關時到達頂 | 無倒退、結束 = 100% |
-| K07 | 關卡 3 的反例 | `node tests/script.js l3_dry` | 拆掉一條雲水管後峰值溫度超標且不過關 | 峰值 > 85 °C、600 s 內未過關 |
+| K06 | 目標進度條單調 | `node tests/script.js l3` | 整個腳本期間進度值不減（倒帶除外），過關時到達頂 | 無倒退、結束 = 100%（實測 2764 tick 逐 tick 取樣 0 次倒退、結束 100%；另一條在倒帶後仍 0 次倒退） |
+| K07 | 關卡 3 的反例 | `node tests/script.js l3_dry` | 拆掉一條雲水管後峰值溫度超標且不過關 | 峰值 > 85 °C、600 s 內未過關（實測反應爐峰值 **88.0 °C**、600 s 只送達 17/40 core、過熱停機 2 次） |
 | K08 | 結算統計正確 | `node tests/verify.js --full` | 過關面板的每個欄位與 `__aether.stats()` 對照 | 0 個欄位為 0 或缺失（實測關卡 1 於 tick 1694（56.5 s）過關，面板 12 欄與 `__aether.stats()` 逐欄相同、0 欄為 0；面板欄位清單 = `LEVEL.PANEL`） |
 
 ## 量測與判定細節
@@ -159,6 +159,9 @@
   再取 3 次的**中位數**判定 P03–P05；3 次的範圍一併寫進 `docs/report.md`。
 - **量測紀律**：量測期間同機不跑其他工作；`npm test`（快速驗收）與 `test:full` 都不與量測重疊；
   每回合量測前先擷取一次 warm-up 30 秒並丟棄。
+- **場景**：`dist/index.html` 開機直接是**關卡 1**（S06），`?level=2|3` 換關；`?scene=showcase`
+  是 600 tick 暖機好的展示工廠（R 組畫面基準與 G 組的場量測都跑在這個世界上），
+  `?scene=pressure` 是 R04／Z03 的壓力場景。三個瀏覽器群組各自帶自己要的參數。
 - **瀏覽器**：效能以 `%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe`（158）為準，
   Edge 158 另跑一次 `test:full` 當相容性檢查（不作為 P 組判定）。
 

@@ -2,11 +2,10 @@
 
 ## 0. 現在在哪
 
-**M5 關卡與介面進行中**（WP1 關卡資料、WP2 過關腳本、WP3 介面已完成；WP4 音效、WP5 啟動場景
-還沒做）。`node tests/verify.js --full` **157/157**、`npm.cmd test` 121/121。
-三關可破（K01 56.1 s／K02 71.1 s／K03 92.1 s）、憨玩家只過第一關（K04）、HUD 五個區塊與
-結算面板都接上（Z05 最壞節點 4 次/秒）。
-詳細進度與踩坑見 §6，下一步照 `docs/plans/04-m5-levels-hud.md` 的 WP4 接。
+**M5 關卡與介面完成**（K01–K08、Z05–Z07、S05–S06 全綠，`node tests/verify.js --full` **163/163**），
+tag `aether-m5`。開機直接是關卡 1，三關可破（56.1／71.1／92.1 遊戲秒）、憨玩家只過第一關；
+HUD 五個區塊、結算面板、Web Audio 音效（34 節點開機建好、播放 0 新建）都接上了。
+詳細進度與踩坑見 §6，下一步 M6 照 §6.4（P 組效能、開局選單、粒子池）。
 
 | 里程碑 | 狀態 |
 |---|---|
@@ -17,7 +16,7 @@
 | M2 基本渲染 | **完成**（R 組 19 條，`--full` 109/109，每幀 14 draw call） |
 | M3 GPU 場模擬 | **完成**（G01–G06、R09、Z03、Z04；`--full` 119/119，每幀 18 draw call） |
 | M4 倒帶與藍圖 | **完成**（W01–W13；`--full` 142/142，倒帶 8.99× 實速、藍圖 18/18 格） |
-| M5 關卡與介面 | **進行中**（WP1～WP3：三關 + K 組 Node 全綠、HUD 五區塊；`--full` 157/157。WP4 音效、WP5 啟動場景待做） |
+| M5 關卡與介面 | **完成**（K01–K08、Z05–Z07、S05–S06；`--full` 163/163，三關 56.1／71.1／92.1 遊戲秒、音效 34 節點開機建好） |
 | M6 打磨與效能 | 未開始 |
 
 ## 1. M1 做了什麼
@@ -369,28 +368,31 @@ G02／G03／G06／R09／Z04 的比例與計數每次都在同一位數。
 3. 藍圖要能存進「槽」（`BP_MAX = 1024` 已預配置），並支援多個槽切換。
 4. 驗收：H 組（介面／流程）＋ Z05–Z07。
 
-## 6. M5 做了什麼（關卡與介面，進行中）
+## 6. M5 做了什麼（關卡與介面）
 
-計畫：`docs/plans/04-m5-levels-hud.md`（工作包 WP1～WP5）。目前 **WP1～WP3 完成**，
-WP4 音效、WP5 啟動場景與文件同步還沒做。
+計畫：`docs/plans/04-m5-levels-hud.md`（工作包 WP1～WP5）。**五個工作包全部完成**，
+`node tests/verify.js --full` **163/163**，tag `aether-m5`。
 
 | 工作包 | 做了什麼 | 檔案 |
 |---|---|---|
 | WP1 | `src/level.js`：三關的資料台（seed、`shape` 整平清單、脈／噴口／泉坐標、portal、cam、`goal`／`teach`／`extra`）、`loadLevel`／`sample`／`statsOf`、進度只增不減、峰值溫度、L3 的 20 s 滾動窗口 | `src/level.js`、`tests/levels.js`（7 條） |
 | WP2 | `tests/script.js`（逐 tick 取樣的執行器）＋ 四份腳本 `tests/scripts/{l1,l2,l3,l3_dry}.js` ＋ K04 的憨玩家 | `tests/script.js`、`tests/scripts/*.js`（8 條） |
-| WP3 | `src/hud.js`：目標面板、儀表板、14 顆建造鈕、結算面板、狀態列；節點全部開機建好，`setText` 內建 Z05 計數器（重複文字不寫） | `src/hud.js`、`src/index.template.html`、`src/main.js`、`tests/hud.js`（8 條） |
+| WP3 | `src/hud.js`：目標面板、儀表板、14 顆建造鈕、結算面板、狀態列；節點全部開機建好，`setText` 內建 Z05 計數器（重複文字不寫） | `src/hud.js`、`src/index.template.html`、`src/main.js`、`tests/hud.js` |
+| WP4 | `src/audio.js`：開機建好整張節點圖（34 個節點：master→limiter、FM 放置 `thunk`、拆除 `click`、帶通噪聲 `hiss`、兩個 detuned saw 的 `hum`、倒帶掃過、8 個長期 voice），播放只改 gain/frequency；`beep`／`chord` 共用 voice pool，爆了就在這關掉；`M` 靜音 | `src/audio.js`、`src/manifest.json`、`src/main.js`、`tests/hud.js`（+4 條） |
+| WP5 | 開機進關卡 1（`?level=2|3` 換關，`?scene=showcase|pressure` 留給渲染量測）、`gpu.calls` 白名單帳本（Z07）、S06 斷言、文件與 README 同步 | `src/main.js`、`src/gpu.js`、`src/render.js`、`tests/field.js`、`tests/browser.js`、`tests/rewind.js`、`tests/hud.js`、`docs/*`、`README.md` |
 
-### 6.1 M5 驗證（截至 WP3，實際跑過的指令與輸出）
+### 6.1 M5 驗證（實際跑過的指令與輸出）
 
 | 指令 | 結果 |
 |---|---|
-| `node tests/verify.js --full` | **157/157 passed (with browser)** |
+| `node tests/verify.js --full` | **163/163 passed (with browser)** |
 | `npm.cmd test`（workspace 根） | **121/121 passed (fast, no browser)** |
-| `node tests/levels.js` | 7/7（K06 進度單調、峰值、滾動窗口） |
+| `node tests/levels.js` | 7/7（K06 進度單調、峰值、滾動窗口、K08 欄位存在） |
 | `node tests/script.js` | 8/8：K01 56.1 s、K02 71.1 s、K03 92.1 s（反應爐峰值 58.7 °C、窗口 36.0 core/min）、K04 3/3、K06 0 次倒退、K07 峰值 88.0 °C |
-| `node tests/hud.js` | 8/8：Z05 最壞節點 4 次/秒（42 節點、1081 幀、62 次寫入）、K05 三關、島嶼外殼、S05 14/14、K08 12 欄 |
+| `node tests/hud.js` | 13/13：Z05 最壞節點 4 次/秒（42 節點、1082 幀、66 次寫入）、K05 三關、島嶼外殼、Z06 4 條、S05 14/14、K08 12 欄、S06 ready 2,535 ms |
+| `node tests/field.js` | 11/11：G01–G06、R09、Z03、Z04、**Z07 22.2 次/幀（上限 40）** |
 | `node tools/hotscan.js` | 4 region／488 行、**0 命中** |
-| `node tools/check.js` | 9 項全 ok（raw 270,489 B／gzip 81,976 B，預算 1,500,000／450,000） |
+| `node tools/check.js` | 9 項全 ok（raw 286,756 B／gzip 87,022 B，預算 1,500,000／450,000） |
 
 ### 6.2 M5 踩到的坑（WP3 看畫面才抓出來的前兩條）
 
@@ -414,15 +416,39 @@ WP4 音效、WP5 啟動場景與文件同步還沒做。
 4. **結算面板是「紀錄」不是「即時」**：`statsOf()` 的時間用過關當下的 `goalTick`，所以按住 Z
    倒帶之後面板會出現「已過關但送達 14/20」。K08 只比對面板與 `stats()` 是否一致（一致），
    這個語意要改的話得先動 K06 的「倒帶除外」。
+5. **`AudioContext.resume()` 在無頭機台上永遠不 resolve**（實測：`state` 一直停在 `suspended`，
+   `.then` 沒被叫到）。所以音訊模組**開機就一口氣建好整張圖並 `start()` 全部震盪器**（34 個節點），
+   播放只是 gain/frequency 的包絡；任何地方都不 `await resume()`，只把 Promise 丟出去並 catch。
+   「新建節點 ≤ 8/秒」因此天然是 0：Z06 那條量到的是 4 秒播放 0 個新節點，而爆音的 `beep`/`chord`
+   用的是 8 個**永久** voice，搶不到就記 `drops`、不會去 `create*`。
+6. **開機場景從 showcase 改成關卡 1（S06）會牽動三個瀏覽器群組**：R 組的畫面基準、G 組的場
+   量測、W 組的倒帶都建立在「展示工廠」那個世界上，所以 `tests/browser.js`、`tests/field.js`、
+   `tests/rewind.js` 一律改成開 `dist/index.html?scene=showcase`；`tests/hud.js` 是最後一個重開
+   乾淨 URL 的群組，它的 S06 就是驗「沒有參數時是不是關卡 1」。`?level=2|3` 只換關不換場景。
+7. **Z07 的帳本掛在 `renderFrame` 的結尾**（`gpu.calls.close()`），不是渲染器自己數：包膜的六個
+   白名單名稱（`createCommandEncoder`/`submit`/`writeBuffer`/`getCurrentTexture`/
+   `beginRenderPass`/`beginComputePass`）累進總數，`close()` 才記一幀並更新峰值。量測取「兩次快照
+   的差 ÷ 幀數差」，所以任何一幀偷開新物件都會在平均值上露出來，而且同一個視窗同時確認 `create*`
+   沒有動（那本是 Z04 的地盤）。
 
-### 6.3 M5 尚未做（老實寫）
+### 6.3 M5 尚未做／取捨（老實寫）
 
-- **WP4 音效**（Z06）：`src/audio.js` 還沒建，`AudioContext` 節點圖與 voice pool 計數器未接。
-- **WP5**：啟動場景還是 showcase（S06 要求 10 秒內進入關卡 1）；`?level=` 參數、Z07 每幀白名單
-  計數、`acceptance.md` 的 S06 實測值、README 的 M5 段落都還沒做。
-- 倒帶沒有時間軸 UI；藍圖沒有「槽」；HUD 的「不可負擔」只看 `canBuild`（沒有經濟系統）。
+- **音效在無頭機台上聽不到**：`AudioContext` 建得出來但停在 `suspended`，`--mute-audio` 也沒接出
+  音效裝置。Z06 驗的是「節點圖開機建好、播放不新建、pool 共用與回收」，**音質本身仍需人工開瀏覽器
+  聽一次**（M6）。
+- **HUD 沒有開局選單／種子輸入框**：`?level=2|3` 是唯一換關入口，`Enter` 進下一關，沒有關卡選擇畫面。
+- 倒帶沒有時間軸 UI；藍圖沒有「槽」（`BP_MAX = 1024` 只是容量）；HUD 的「不可負擔」只看
+  `canBuild`，因為沒有經濟系統。
+- 儀表板的 `gpu frame` 目前是 `not measured`：timestamp-query 是 P01／M6 的工作，現在只顯示 CPU 幀時間。
 - 建造鈕副標裡幫浦顯示 `free->-`、反應爐 `1C+W->- <85C`：這兩種「吃流體不吐物品」的零件
   文字最弱，M6 若要更好看，資料要從 `D.RECIPE` 補一個 fluid 輸出欄位。
+- R15（粒子池）與 Z05–Z07 之外仍屬 M6 的項目（P 組效能、`docs/report.md`）沒有動。
+
+### 6.4 下一步（M6 打磨與效能）
+
+1. timestamp-query（P01）＋ P02–P05 的 3×60 s 量測與 `docs/report.md`。
+2. 開局選單／種子輸入框／關卡選擇，R15 粒子池，藍圖槽。
+3. 人工開瀏覽器聽一次音效、看一次三關的畫面（自動測試只驗幾何與數值）。
 
 ## 7. 接手必讀
 

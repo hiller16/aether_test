@@ -97,7 +97,7 @@ async function run(add, opts) {
   const js = (s) => b.eval(s);
   try {
     await b.send('Network.enable');
-    await b.open(path.resolve(ROOT, 'dist', 'index.html'), 2500);
+    await b.open(path.resolve(ROOT, 'dist', 'index.html') + '?scene=showcase', 2500);
     await b.waitFor("__aether && __aether.gpu === 'ok'", 40000);
 
     // ---- R01 boot and fixed drawing buffer ------------------------------------------

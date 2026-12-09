@@ -62,7 +62,7 @@ async function run(add, opts) {
   };
   try {
     await b.send('Network.enable');
-    await b.open(dist, 2500);
+    await b.open(dist + '?scene=showcase', 2500);
     await b.waitFor("__aether && __aether.gpu === 'ok'", 40000);
     await b.waitFor('__aether.frames > 130', 60000);
 
@@ -76,6 +76,34 @@ async function run(add, opts) {
       z0.f >= 100 && grew.length === 0,
       'frames ' + z0.f + '->' + z1.f + ': ' + (grew.length ? grew.join(', ') : 'all create* counters still')
         + ' | ' + JSON.stringify(z1.c));
+
+    // ---- Z07 a frame only makes the calls it has to ---------------------------------
+    // The same window reads the whitelist ledger: every call belongs to one of six names, the total
+    // per frame stays inside the budget, and no object creator joined them (Z04 watches those).
+    const LEDGER = '__aether.debug.gpu.calls';
+    const READ = 'JSON.stringify({f:' + LEDGER + '.frames,n:' + LEDGER + '.byName,'
+      + 'c:__aether.field.creates()})';
+    const q0 = JSON.parse(await js(READ));
+    await cdp.sleep(2500);
+    const q1 = JSON.parse(await js(READ));
+    const ALLOWED = ['createCommandEncoder', 'submit', 'writeBuffer', 'getCurrentTexture',
+      'beginRenderPass', 'beginComputePass'];
+    const qf = q1.f - q0.f;
+    let qTotal = 0;
+    const qEach = [], qOff = [];
+    for (const k in q1.n) {
+      const d = q1.n[k] - (q0.n[k] || 0);
+      qTotal += d;
+      qEach.push(k + ' ' + (d / qf).toFixed(1));
+      if (ALLOWED.indexOf(k) < 0) qOff.push(k);
+    }
+    let qGrew = [];
+    for (const k in q0.c) if (q1.c[k] !== q0.c[k]) qGrew.push(k + '+' + (q1.c[k] - q0.c[k]));
+    add('Z07 every call a frame makes is on the whitelist and there are at most 40 of them',
+      qf >= 60 && qTotal / qf <= 40 && qOff.length === 0 && qGrew.length === 0,
+      (qTotal / qf).toFixed(1) + ' calls per frame over ' + qf + ' frames (ceiling 40): ' +
+      qEach.join(', ') + (qOff.length ? ', off the list: ' + qOff.join(',') : ', nothing off the list') +
+      '; create* while measuring: ' + (qGrew.length ? qGrew.join(', ') : 'none'));
 
     // ---- G01 compute really runs, on a field that is not zero ----------------------
     const st = JSON.parse(await js('JSON.stringify(__aether.field.stats())'));
