@@ -530,7 +530,7 @@ WP4 timestamp 與 P 組 → WP5 文件）。門檻一律以 `f582789`（核准�
 |---|---|
 | `node tools/build.js` | raw 323,863 B（gzip 99,345 B）、min 167,834 B（min+gzip 60,002 B） |
 | `npm test`（`node tests/verify.js`） | **122/122**（含 `the version string follows the milestone`、W12 拒絕碼 1／2／4、hotscan 0 命中） |
-| `node tests/verify.js --full`（乾淨副本，連跑 3 次） | **172/172 / 172/172 / 172/172**，R08 三條每次都綠、數字完全一致（近環 2.47×、中環 1.67×、遠環 1.15×、全圖 159.3→160.1／160.2、錨點離投影 16 px），每次約 210 s。在要打上 `aether-m6` 的那個 commit（`4d17ffc`）上重跑過一次，結果相同 |
+| `node tests/verify.js --full`（乾淨副本，連跑 3 次） | **172/172 / 172/172 / 172/172**，R08 三條每次都綠、數字完全一致（近環 2.47×、中環 1.67×、遠環 1.15×、全圖 159.3→160.1／160.2、錨點離投影 16 px），每次約 210 s。程式碼與 `aether-m6` 標籤所指的狀態相同（標籤之後只差文件） |
 | `node tests/browser.js` | 22/22（R15 兩條在內） |
 | `node tests/hud.js` | 18/18（含建造列幾何、狀態列、資源格、開局選單與種子欄） |
 | `node tests/perf.js` | **7/7**：P01 讀回 100.0%、P02 3×60.3 s（13,848／13,828／13,869 幀）、P03 4.20 ms、P04 9.00 ms、P05 10.60 ms（最差單幀 41.80 ms）、P07 最差取樣 items 2946／pipes 302／machines 155／後處理全開、P08 30.01 ticks/s 與 0 追丟 |
