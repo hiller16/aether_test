@@ -42,7 +42,9 @@ async function shoot(b, file) {
   fs.mkdirSync(OUT, { recursive: true });
   const only = process.argv.indexOf('--level');
   const want = only >= 0 ? [Number(process.argv[only + 1])] : [1, 3];
-  const b = await cdp.launch({ width: VIEW.w, height: VIEW.h, budgetMs: 200000,
+  // dsf 0.75 keeps the CSS layout at 1280x800 (the size the problems were reported on) while the
+  // image itself comes out at 960x600, which is what .clinerules 20-看圖 allows reading back.
+  const b = await cdp.launch({ width: VIEW.w, height: VIEW.h, dsf: 0.75, budgetMs: 200000,
     budgetLabel: 'interface shots' });
   const shots = [];
   try {
