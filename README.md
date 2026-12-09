@@ -1,19 +1,22 @@
 # Aether Forge（乙太鍛造廠）
 
 WebGPU 的 3D 程序化浮空島自動化工廠：**單一交付檔 `dist/index.html`**，無引擎、無貼圖、無模型、零網路請求。
-目前進度：**M5 關卡與介面完成**（開機就是關卡 1，三關可破：56.1／71.1／92.1 遊戲秒；
-目標面板、儀表板、14 顆建造鈕、結算面板、Web Audio 音效都接上了。
-`node tests/verify.js --full` 163/163 全綠，`npm.cmd test` 121/121）。
-下一步 M6：效能量測（timestamp-query、P 組）、開局選單、粒子池。
+目前進度：**M6 打磨與效能完成**（最後一個里程碑，tag `aether-m6`）。開機就是關卡 1，三關可破：
+56.1／71.1／92.1 遊戲秒；GPU timestamp（`?ts=1`）、P 組 3 × 60 s 量測（p50 4.20／p99 9.00／
+p99.9 10.60 ms、30.01 ticks/s、0 追丟）、1024 slot 粒子池（一次 draw call）、開局選單（選關＋世界種子）
+都上線了。`node tests/verify.js --full` 172/172 全綠（在 git 乾淨的副本連跑 3 次都是 172/172），
+`npm.cmd test` 122/122。最終報告 `docs/report.md`。
 
 ## 操作
 
-右鍵旋轉、中鍵平移、滾輪縮放、左鍵放置、Shift+左鍵或 `X` 拆除、`1`–`9`／`Q`／`E` 換建築、
-`R` 旋轉、`V` 切換陰影、**按住 `Z` 倒帶**（最多 30 秒）、`M` 靜音、過關後 `Enter` 下一關。
+右鍵旋轉、中鍵平移、滾輪縮放、左鍵放置、Shift+左鍵或 `X` 拆除、`1`–`8`／`Q`／`E` 換建築、
+`R` 旋轉、`V` 切換陰影、**按住 `Z` 倒帶**（最多 30 秒）、`M` 靜音、過關後 `Enter` 下一關、
+`H` 開局選單（選關卡、填世界種子；`Enter`／`Esc` 關掉）。
 藍圖：`B` 標第一個角、再按 `B` 把兩角之間的框取起來（`Esc` 丟掉）；拿著藍圖時 `R` 轉整塊 90°、
 左鍵整塊貼上。
 URL 參數：不帶參數＝關卡 1，`?level=2|3` 換關，`?scene=showcase` 是暖機好的展示工廠
-（R／G／W 組測試跑它），`?scene=pressure` 是壓力場景（2,400+ 物品、流體與熱全開）。
+（R／G／W 組測試跑它），`?scene=pressure` 是壓力場景（2,900+ 物品、流體與熱全開），
+`?ts=1` 啟動 GPU timestamp（儀表板的 `gpu frame` 那一列才會有數字）。
 
 ## 指令（在本資料夾）
 
@@ -27,7 +30,9 @@ node tools/check.js            交付檔體積與自含檢查
 node tests/verify.js --full    加無頭 Chrome 158 的 R／G／Z／W／S／K 組（M2 起）
 node tests/rewind.js           瀏覽器端的 W03／W07／W09 與藍圖貼上煙霧（`--full` 會自動跑）
 node tests/hud.js              瀏覽器端的 Z05／Z06、K05／K08、S05／S06（`--full` 會自動跑）
-node tests/perf.js             P 組：3 × 60 s 每幀 CPU／GPU 時間（M6）
+node tests/perf.js             P 組：3 × 60 s 每幀 CPU／GPU 時間（`--vsync` 跑 P06、`--runs=N --seconds=N` 快速試）
+node tools/hotscan.js          Z01：幀迴圈熱區不得出現配置／正則／JSON
+node tools/shots.js            介面截圖與幾何數值（`_shots/`，不進版控）
 ```
 
 在 workspace 根：`npm.cmd test`（= aether）、`npm.cmd run test:orbit`、`npm.cmd run test:underwater`。
@@ -40,6 +45,7 @@ node tests/perf.js             P 組：3 × 60 s 每幀 CPU／GPU 時間（M6）
 | `docs/plans/02-m3-gpu-field.md` | M3 實作計畫：GPU 流體／熱場的 dispatch 順序、係數、綁定與取捨 |
 | `docs/plans/03-m4-rewind-blueprint.md` | M4 實作計畫：日誌雙游標與倒帶、藍圖選取／旋轉／原子貼上 |
 | `docs/plans/04-m5-levels-hud.md` | M5 實作計畫：三關資料、過關腳本與憨玩家、HUD 五區塊、音效、啟動場景 |
+| `docs/plans/05-m6-polish-perf.md` | M6 實作計畫：使用者回報的三個問題、粒子池、開局選單、GPU timestamp 與 P 組量測、文件收尾 |
 | `docs/acceptance.md` | 驗收標準：A／W／R／G／Z／P／S／K 八組，每條附指令與門檻 |
 | `docs/reviews/selfreview-01.md` | 自審 01：25 條發現 → 處置 → 落點，含算術複核 |
 | `docs/progress.md` | 交接：完成了什麼、驗證指令與輸出、已知問題 |
