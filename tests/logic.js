@@ -1087,19 +1087,25 @@ function run(add, AF) {
     };
     // 1 overlap: the destination already holds the middle of the block
     const o1 = BP.paste(sim, 8, 11, 2, 0, 1);
+    const f1 = BP.info().fail;
     const c1 = stillClean('overlap');
     // 2 out of bounds: a 5 wide box hung off x = 30 leaves the island
     const o2 = BP.paste(sim, 30, 10, 2, 0, 1);
+    const f2 = BP.info().fail;
     const c2 = stillClean('out');
     // 3 support: a hole two levels below the paste gives the block nothing to stand on
     flat(sim, 2, 4, 9, 4, 0);
     const o3 = BP.paste(sim, 3, 4, 2, 0, 1);
+    const f3 = BP.info().fail;
     const c3 = stillClean('support');
+    // The acceptance row names all three reject codes, so each one is read straight after the
+    // paste that produced it rather than only at the end of the run.
     add('W12 overlap, out of bounds and missing support each reject the whole block',
       o1 === 0 && o2 === 0 && o3 === 0 && c1 && c2 && c3 &&
-      BP.info().fail === G.R.NO_SUPPORT,
-      'overlap ' + o1 + ' (reason ' + BP.info().fail + '), out of bounds ' + o2 +
-      ', support ' + o3 + '; hash and journal unchanged after all three: ' + (c1 && c2 && c3));
+      f1 === G.R.OCCUPIED && f2 === G.R.OUT && f3 === G.R.NO_SUPPORT,
+      'overlap ' + o1 + ' (reason ' + f1 + '), out of bounds ' + o2 + ' (reason ' + f2 +
+      '), support ' + o3 + ' (reason ' + f3 + '); wanted ' + G.R.OCCUPIED + '/' + G.R.OUT + '/' +
+      G.R.NO_SUPPORT + '; hash and journal unchanged after all three: ' + (c1 && c2 && c3));
     // and the block is still in hand afterwards, so the next attempt can succeed
     const n = BP.paste(sim, 16, 14, 2, 2, 1);
     run_(sim, 2);

@@ -12,6 +12,7 @@
 const fs = require('fs'), path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 const cdp = require(path.join(ROOT, 'tools', 'cdp.js'));
+const { decode } = require(path.join(ROOT, 'tools', 'png.js'));
 const L1 = require('./scripts/l1.js');
 
 function loadLevels() {
@@ -39,6 +40,48 @@ function shellCount(lv) {
     G.flatten(s, q[0], q[1], q[2], q[3], q[4]);
   }
   return M.buildIsland(s.terrainH, L.GRID_X, L.GRID_Y, s.noisePerm).count;
+}
+
+// What the interface review measures without looking at a picture: the texts the user reads and
+// the boxes they sit in. Kept as one page expression so a check is one round trip.
+const GEO_DUMP = '(function(){'
+  + 'var g=function(s){var e=document.querySelector(s);if(!e)return null;'
+  + 'var r=e.getBoundingClientRect();'
+  + 'return {x:Math.round(r.left),y:Math.round(r.top),w:Math.round(r.width),'
+  + 'h:Math.round(r.height),bottom:Math.round(r.bottom)};};'
+  + 'var clipped=[];var btns=document.querySelectorAll("#hud .btn");'
+  + 'for(var i=0;i<btns.length;i++){var n=btns[i].querySelector(".n");'
+  + 'if(n.scrollWidth>n.clientWidth+1)clipped.push(n.textContent);}'
+  + 'var goal=g("#hud .pan.left"),build=g("#hud .build");'
+  + 'var ov=(goal&&build)?Math.max(0,Math.min(goal.bottom,build.y)-Math.max(goal.y,build.y)):0;'
+  + 'var v=document.getElementById("view");'
+  + 'return JSON.stringify({version:__aether.version,level:__aether.level,'
+  + 'status:(document.getElementById("boot").textContent||"").split("\\n")[0],'
+  + 'goal:goal,build:build,overlapPx:ov,buttons:btns.length,clipped:clipped,'
+  + 'view:[v.clientWidth,v.clientHeight]});})()';
+
+// Newest milestone the project has a plan for: the version string has to agree with it.
+function milestone() {
+  let newest = 0;
+  for (const f of fs.readdirSync(path.join(ROOT, 'docs', 'plans'))) {
+    const m = /-m(\d+)-/.exec(f);
+    if (m && Number(m[1]) > newest) newest = Number(m[1]);
+  }
+  return newest;
+}
+
+// Average colour of a small block of the screenshot, used by the resource visibility check.
+function block(file, x, y, n) {
+  const im = decode(file), half = (n / 2) | 0;
+  let r = 0, g = 0, b = 0, k = 0;
+  for (let j = y - half; j <= y + half; j++) {
+    for (let i = x - half; i <= x + half; i++) {
+      if (i < 0 || j < 0 || i >= im.w || j >= im.h) continue;
+      const o = (j * im.w + i) * im.ch;
+      r += im.data[o]; g += im.data[o + 1]; b += im.data[o + 2]; k++;
+    }
+  }
+  return k ? [Math.round(r / k), Math.round(g / k), Math.round(b / k)] : [0, 0, 0];
 }
 
 const PAGE = 'file:///' + path.resolve(ROOT, 'dist', 'index.html').replace(/\\/g, '/');
@@ -108,6 +151,27 @@ async function run(add, opts) {
       (stale.length ? ' STALE ' + stale.join(',') : '') +
       (over.length ? ' OVER CAPACITY ' + over.join(',') : '') +
       (repeated.length ? ' UNCHANGED ' + repeated.join(',') : ''));
+
+    // ---- S05 the interface fits the window it is played in (1280x800) --------------
+    // The user read both problems off a 1280x800 screenshot: the build bar sat on the last line
+    // of the goal panel, three piece names were cut in half, and the status line still said
+    // "level 1" after a level change. Measured here instead of by eye.
+    const geo = JSON.parse(await js(GEO_DUMP));
+    add('S05 at 1280x800 the build bar clears the goal panel and no piece name is cut',
+      geo.buttons === 14 && geo.overlapPx === 0 && geo.clipped.length === 0 &&
+      geo.goal && geo.build && geo.build.y > geo.goal.bottom,
+      'build bar ' + (geo.build ? geo.build.y + '..' + geo.build.bottom : 'none') +
+      ', goal panel ' + (geo.goal ? geo.goal.y + '..' + geo.goal.bottom : 'none') +
+      ' (overlap ' + geo.overlapPx + ' px), ' + geo.buttons + ' buttons, cut: ' +
+      (geo.clipped.length ? geo.clipped.join(' / ') : 'none') + ' (window ' + geo.view.join('x') + ')');
+    const wantVersion = '0.0.0-m' + milestone();
+    const statusLevel = /level (\d+)/.exec(geo.status);
+    add('S05 the status line names the loaded level and the milestone version',
+      geo.version === wantVersion && !!statusLevel &&
+      Number(statusLevel[1]) === geo.level && new RegExp('^Aether Forge ' + wantVersion + '\\s')
+        .test(geo.status),
+      'top left reads "' + geo.status.slice(0, 46) + '" with level ' + geo.level +
+      ', page version ' + geo.version + ' (plans go up to m' + milestone() + ')');
 
     // ---- Z06 the node graph is built at boot and playing spends nothing ------------
     const s0 = JSON.parse(await js('JSON.stringify(__aether.sound.stats())'));
@@ -202,6 +266,44 @@ async function run(add, opts) {
       s3.hits === s2.hits + 1 && s3.created === s2.created,
       (s3.hits - s2.hits) + ' hit for one latch within 420 ms, ' +
       (s3.created - s2.created) + ' node created, ' + s3.drops + ' refused in total');
+
+    // ---- the resource fields can be seen from orbit ---------------------------------
+    // The first level tells the player to "build a miner on the ore field", so an ore vein, an
+    // aether geyser and a cloud spring have to read differently from ordinary grass at a glance.
+    // Seen from the standard orbit pose, the deck pixel of each cell is compared with a plain one.
+    await js('__aether.loadLevel(3);1');       // the world that has all three resources
+    await cdp.sleep(600);
+    const rc = JSON.parse(await js('JSON.stringify(__aether.resourceCells() || {})'));
+    await js('var c=__aether.debug.cam;c.yaw=118;c.pitch=56;c.dist=34;c.tx=16;c.ty=16;c.tz=3;'
+      + 'c.sYaw=c.yaw;c.sPitch=c.pitch;c.sDist=c.dist;c.sTx=16;c.sTy=16;c.sTz=3;1');
+    await cdp.sleep(900);
+    const rcFile = path.join(out, 'hud-resources.png');   // png: tools/png.js decodes that
+    await b.screenshot(rcFile);
+    const view = JSON.parse(await js('JSON.stringify([document.getElementById("view").clientWidth,'
+      + 'document.getElementById("view").clientHeight])'));
+    const at = async (p) => {
+      if (!p) return null;
+      const q = (await js('__aether.project(' + p[0] + ',' + p[1] + ',' + (p[2] + 0.02) + ')')).split(',');
+      return [Math.round(Number(q[0]) * 1280 / (view[0] || 1280)),
+        Math.round(Number(q[1]) * 800 / (view[1] || 800))];
+    };
+    const spot = {};
+    for (const tag of ['1', '2', '3', '0']) spot[tag] = await at(rc[tag]);
+    const col = {};
+    for (const tag of ['1', '2', '3', '0']) col[tag] = spot[tag] ? block(rcFile, spot[tag][0], spot[tag][1], 7) : null;
+    const warm = (c) => (c ? c[0] - c[2] : 0);
+    const lit = (c) => (c ? 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] : 0);
+    const seen = ['0', '1', '2', '3'].filter((t) => !!col[t]).length;
+    const cool = (c) => (c ? c[2] - c[0] : 0);
+    add('the ore field, the geysers and the springs read differently from grass on screen',
+      seen === 4 && warm(col[1]) - warm(col[0]) >= 25 && cool(col[2]) - cool(col[0]) >= 25 &&
+      cool(col[3]) - cool(col[0]) >= 15 && lit(col[2]) - lit(col[0]) >= 10,
+      'grass rgb ' + col[0] + ' (warm ' + warm(col[0]) + ', cool ' + cool(col[0]) + ') vs vein ' +
+      col[1] + ' (warm ' + warm(col[1]) + '), geyser ' + col[2] + ' (cool ' + cool(col[2]) +
+      ', luma ' + lit(col[2]).toFixed(0) + ' vs ' + lit(col[0]).toFixed(0) + '), spring ' + col[3] +
+      ' (cool ' + cool(col[3]) + ') at ' +
+      [spot[1], spot[2], spot[3]].map((p) => (p ? p.join(',') : '-')).join(' / ') +
+      ', shot ' + rcFile);
 
     // ---- S06 double clicking the file lands in level 1 -----------------------------
     // The same page with nothing in the address bar: no scene, no level, no test hook called.

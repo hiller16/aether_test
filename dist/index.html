@@ -18,7 +18,7 @@
     position: absolute; padding: 7px 11px; border: 1px solid #22364a; border-radius: 7px;
     background: rgba(6, 12, 20, .74); font: 12px/1.5 Consolas, "Courier New", monospace;
   }
-  #hud .left { left: 12px; bottom: 104px; width: 372px; }
+  #hud .left { left: 12px; bottom: 154px; width: 372px; }
   #hud .right { right: 12px; top: 12px; min-width: 214px; }
   #hud .mid {
     left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 330px;
@@ -41,14 +41,16 @@
     display: flex; flex-direction: column; align-items: center; gap: 4px;
     pointer-events: auto; white-space: nowrap;
   }
-  /* A row of pieces that wraps onto a second line when the window is narrow. */
-  #hud .btns { display: flex; flex-wrap: wrap; justify-content: center; max-width: 96vw; }
+  /* Two fixed rows of seven (plan 13 has 14 pieces): at 1280 px the old wrapping bar reached
+     640 px wide and grew tall enough to sit on top of the goal panel, and a long name such as
+     "elevated belt" was cut by the 76 px button. A grid keeps both numbers predictable. */
+  #hud .btns { display: grid; grid-template-columns: repeat(7, 104px); gap: 5px 6px; }
   #hud .btn {
-    margin: 0 3px; padding: 4px 7px 5px; width: 76px; text-align: left; flex: 0 0 auto;
+    margin: 0; padding: 4px 7px 5px; width: 104px; text-align: left;
     border: 1px solid #22364a; border-radius: 6px; background: rgba(8, 16, 26, .88);
     color: #b9d5e8; font: 11px/1.3 Consolas, "Courier New", monospace; cursor: pointer;
   }
-  #hud .btn .n { display: block; color: #dbeefc; }
+  #hud .btn .n { display: block; color: #dbeefc; white-space: nowrap; }
   #hud .btn .r { display: block; color: #6f8ca3; font-size: 10px; white-space: normal; }
   #hud .btn.on { border-color: #6fc7f2; background: rgba(20, 48, 68, .92); }
   #hud .btn.dim { opacity: .45; }
@@ -923,7 +925,9 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // clashing top-level names. Runs once at load time; nothing here is per frame.
   if (typeof globalThis.AF === 'undefined') globalThis.AF = {};
   if (!globalThis.AF.SHADERS) globalThis.AF.SHADERS = {};
-  if (!globalThis.AF.VERSION) globalThis.AF.VERSION = '0.0.0-m2';
+  // The version follows the milestone that is finished: docs/progress.md 的 §0 寫哪一個里程碑
+  // 完成，這裡就是同一個數字，tests/verify.js 會把兩者對在一起檢查（M6）。
+  if (!globalThis.AF.VERSION) globalThis.AF.VERSION = '0.0.0-m6';
   if (typeof module !== 'undefined' && module.exports) module.exports = globalThis.AF;
 })();
 
@@ -3224,12 +3228,17 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // identical (no cracks) while still reading as hand hewn rock.
   // Materials: 5 grass on the deck, 4 rock on the cliffs, 11 pale stone on the underside.
   const ISLAND_TOP = 5, ISLAND_SIDE = 4, ISLAND_BOTTOM = 11;
+  // A resource column wears the colour of what it holds, indexed by TAG: ore vein = 6 (rust),
+  // aether geyser = 8 (glows), cloud spring = 9 (pale water). The tutorial says "build a miner on
+  // the ore field", so the field has to be readable from the air; the palette already carries
+  // these, which keeps the material block and the draw call count untouched.
+  const DECK_MAT = new Int32Array([ISLAND_TOP, 6, 8, 9]);
   // `out` (optional) is a Float32Array the caller owns, wide enough for the shell: the boot path
   // leaves it out and gets an array of its own, a level reload passes one in and only has to
   // report `count`. Heights are clamped to 1..4 by genWorld, so a shell never needs more than
   // gx*gy*(12 + 24*4) vertices; render reserves twice the boot island, which is well above that
   // for the worlds the page can show (measured: 14.7k boot, 15.8k for levels 1..3).
-  function buildIsland(terrainH, gx, gy, perm, out) {
+  function buildIsland(terrainH, gx, gy, perm, out, tag) {
     const b = out ? new FixedBuilder(out) : new Builder();
     const solid = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < gx && y < gy &&
       z < terrainH[y * gx + x];
@@ -3245,11 +3254,13 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     for (let y = 0; y < gy; y++) {
       for (let x = 0; x < gx; x++) {
         const h = terrainH[y * gx + x];
+        const tg = tag ? tag[y * gx + x] : 0;
+        const deck = tg > 0 && tg < DECK_MAT.length ? DECK_MAT[tg] : ISLAND_TOP;
         for (let z = 0; z < h; z++) {
           if (z + 1 >= h) {                            // deck
             corner(x, y, z + 1, A); corner(x + 1, y, z + 1, B);
             corner(x + 1, y + 1, z + 1, C); corner(x, y + 1, z + 1, E);
-            quad(b, A, B, C, E, ISLAND_TOP, 0.55);
+            quad(b, A, B, C, E, deck, 0.55);
           }
           if (z === 0) {                               // underside, seen from the cloud sea
             corner(x, y, z, A); corner(x + 1, y, z, B);
@@ -4492,7 +4503,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   function makeAssets(sim) {
     const specs = M.makePartSpecs();
     const comb = M.buildCombined(specs);
-    const island = M.buildIsland(sim.s.terrainH, GX, GY, sim.s.noisePerm);
+    const island = M.buildIsland(sim.s.terrainH, GX, GY, sim.s.noisePerm, null, sim.s.terrainTag);
     // The shell is rebuilt whenever the world is replaced (a level load), so reserve room for it
     // instead of shipping a new buffer: twice the boot island is well over what any of the
     // worlds needs (mesh.js keeps the heights at 1..4).
@@ -4528,7 +4539,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // into the reserved array. Returns the new vertex count, or 0 when the shell does not fit.
   function refreshIsland(ren) {
     const s = ren.store;
-    const r = M.buildIsland(s.terrainH, GX, GY, s.noisePerm, ren.islandBuf);
+    const r = M.buildIsland(s.terrainH, GX, GY, s.noisePerm, ren.islandBuf, s.terrainTag);
     if (r.overflow || r.count > ren.islandCap) return 0;
     // The fifth argument counts elements, not bytes - the same form the instance uploads below use.
     ren.gpu.device.queue.writeBuffer(ren.gpu.geomBuf, ren.islandBase * M.VERT_FLOATS * 4,
@@ -4774,6 +4785,26 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   }
 
   // ---- uniforms ----------------------------------------------------------------
+  // Where the first instance of a part ended up in the world (x, y, z) or null. The acceptance
+  // probes use this instead of assuming where a scene placed a building: R08 measures the bloom
+  // around the reactor core, and the core is only in the instance list if a reactor is standing.
+  function partAnchor(r, partId) {
+    const base = r.gpu.partBase[partId], a = r.store.partInst;
+    for (let i = 0; i < r.nParts; i++) {
+      const o = i * IFLOATS;
+      if (a[o + 8] === base) return [a[o], a[o + 1], a[o + 2]];
+    }
+    return null;
+  }
+
+  // The first cell holding a building of that kind, straight out of the machine list. A scene
+  // builder may have written cellKind itself, so this is more reliable than a cached cell.
+  function findCell(r, kind) {
+    const s = r.store, lm = s.listMachine, n = s.listCount[2];
+    for (let i = 0; i < n; i++) if ((s.cellKind[lm[i]] & 15) === kind) return lm[i];
+    return -1;
+  }
+
   function uploadScene(r, cam, time) {
     const gpu = r.gpu, sc = gpu.scene;
     sc.set(cam.viewProj, 0);
@@ -4917,6 +4948,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   const RENDER = {
     makeAssets: makeAssets, attach: attach, frame: frame, snapshotPrev: snapshotPrev,
     refreshIsland: refreshIsland, islandStamp: islandStamp,
+    partAnchor: partAnchor, findCell: findCell,
     setGhostTint: setGhostTint, BASE_Z: BASE_Z, ITEM_LIFT: ITEM_LIFT
   };
   AF.RENDER = RENDER;
@@ -5074,7 +5106,9 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       const kind = opts.palette[i];
       const b = add(doc, 'button', 'btn', btnRow);
       b.type = 'button';
-      add(doc, 'span', 'n', b).textContent = (KEYS[i] ? KEYS[i] + '  ' : '') + opts.names[i];
+      const short = (opts.shorts && opts.shorts[i]) || opts.names[i];
+      add(doc, 'span', 'n', b).textContent = (KEYS[i] ? KEYS[i] + '  ' : '') + short;
+      b.title = opts.names[i];                   // the full name is one hover away
       subs.push(add(doc, 'span', 'r', b, 'btn.' + i));
       subs[i].textContent = recipeText(kind);
       buttons.push(b);
@@ -5533,6 +5567,10 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     K.MINE, K.FURNACE, K.FORGE, K.PIPE, K.PUMP, K.REACTOR, K.PORTAL];
   const NAMES = ['belt', 'ramp belt', 'elevated belt', 'splitter', 'merger', 'drop tube', 'lift',
     'miner', 'furnace', 'forge', 'pipe', 'pump', 'reactor', 'portal'];
+  // The build bar shows the short form so a button never has to cut a name in half; the full name
+  // stays in the selection line, in the tooltip and in the status readout.
+  const SHORTS = ['belt', 'ramp', 'elevated', 'splitter', 'merger', 'drop tube', 'lift',
+    'miner', 'furnace', 'forge', 'pipe', 'pump', 'reactor', 'portal'];
   const REASONS = ['ok', 'occupied', 'outside', 'too high', 'no support',
     'needs an ore vein', 'needs a spring or geyser', 'reactor already placed', 'nothing to remove'];
 
@@ -5598,6 +5636,65 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     // as soon as every condition of the level is met. Returns the tick it stopped at.
     fastForward: function (n, ops) { return fastForward(n | 0, ops); },
 
+    // R08 (docs/acceptance.md) measures the bloom around a reactor core, so it needs one that is
+    // definitely glowing instead of whatever the earlier checks left in the world. Pin the two
+    // inputs the core emissive reads - its temperature and the overheat latch - plus the clock the
+    // glow pulses with, then freeze. Returns the core's world position from the instance list, so
+    // the camera and the measurement rings sit on the thing that is actually lighting the frame.
+    bloomScene: function (temp) {
+      if (!sim || !ren) return null;
+      const s = sim.s;
+      let c = AF.RENDER.findCell(ren, K.REACTOR);
+      if (c < 0) {                        // a world without one gets it built here
+        const spot = D.cellOf(16, 16, AF.GRID.surfaceZ(s, D.cellOf(16, 16, 0)));
+        if (!AF.SIM.build(sim, spot, K.REACTOR, 0)) return null;
+        c = spot;
+      }
+      api.freeze = 1;                    // no tick may move the state between the two frames
+      s.cellTemp[c] = temp > 0 ? temp : 72;
+      s.cellFlags[c] &= ~AF.SIM.FLAG.OVERHEAT;
+      gameT = (Math.PI / 2 + Math.PI * 2) / 3.1;   // the pulse at its brightest, then stopped
+      AF.RENDER.snapshotPrev(ren);
+      AF.FIELD.upload(gpu.field, sim.s);
+      return { cell: c, temp: s.cellTemp[c], flags: s.cellFlags[c], time: gameT,
+        core: AF.RENDER.partAnchor(ren, AF.MESH.PART.CORE) };
+    },
+    // The instance position of the reactor core (null when none is standing). Read one frame after
+    // bloomScene, because a core built there only reaches the instance list on the next frame.
+    coreAnchor: function () {
+      return ren ? AF.RENDER.partAnchor(ren, AF.MESH.PART.CORE) : null;
+    },
+    // One cell of every resource the world has, plus a plain grass cell to compare it with, as
+    // world positions on top of the deck. The interface check uses these to prove the ore field,
+    // the geysers and the springs can be told apart on screen.
+    resourceCells: function () {
+      if (!sim) return null;
+      const s = sim.s, ZS = L.GRID_X * L.GRID_Y, out = {};
+      const TAG = D.TAG;
+      const first = (tag) => {
+        for (let i = 0; i < ZS; i++) {
+          if (s.terrainTag[i] === tag) {
+            return [i % L.GRID_X + 0.5, ((i / L.GRID_X) | 0) + 0.5, s.terrainH[i]];
+          }
+        }
+        return null;
+      };
+      out[TAG.VEIN] = first(TAG.VEIN);
+      out[TAG.GEYSER] = first(TAG.GEYSER);
+      out[TAG.SPRING] = first(TAG.SPRING);
+      out[TAG.PLAIN] = null;
+      for (let y = 6; y < 26 && !out[TAG.PLAIN]; y++) {
+        for (let x = 6; x < 26; x++) {
+          const i = y * L.GRID_X + x;
+          if (s.terrainTag[i] === TAG.PLAIN) {
+            out[TAG.PLAIN] = [x + 0.5, y + 0.5, s.terrainH[i]];
+            break;
+          }
+        }
+      }
+      return out;
+    },
+
     // Test hooks: world to canvas pixels and canvas NDC to a build cell. Both allocate a
     // string, which is fine because the frame path never calls them.
     project: function (x, y, z) {
@@ -5662,6 +5759,9 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     if (!sim) return 0;
     const lv = LV.loadLevel(sim, n | 0);
     api.level = lv.id;
+    // The status line names the world that is loaded, so a level change shows up top left too
+    // (it used to keep whatever the address bar asked for at boot).
+    api.scene = 'level ' + lv.id;
     gameT = 0; acc = 0;
     if (hud) {
       HUD.hidePanel(hud);
@@ -6144,7 +6244,8 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       for (let i = 0; i < warm; i++) AF.SIM.step(sim);
       bindInput();
       // The interface exists once the world does: every node it will ever own is made here.
-      hud = HUD.create(document, { palette: PALETTE, names: NAMES, onPick: function (i) { slot = i; } });
+      hud = HUD.create(document, { palette: PALETTE, names: NAMES, shorts: SHORTS,
+        onPick: function (i) { slot = i; } });
       HUD.show(hud, 1);
       // Sound is built the same way as the interface: every node at boot, before the first frame,
       // so playing anything afterwards only moves a gain or a frequency (Z06).

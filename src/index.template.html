@@ -18,7 +18,7 @@
     position: absolute; padding: 7px 11px; border: 1px solid #22364a; border-radius: 7px;
     background: rgba(6, 12, 20, .74); font: 12px/1.5 Consolas, "Courier New", monospace;
   }
-  #hud .left { left: 12px; bottom: 104px; width: 372px; }
+  #hud .left { left: 12px; bottom: 154px; width: 372px; }
   #hud .right { right: 12px; top: 12px; min-width: 214px; }
   #hud .mid {
     left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 330px;
@@ -41,14 +41,16 @@
     display: flex; flex-direction: column; align-items: center; gap: 4px;
     pointer-events: auto; white-space: nowrap;
   }
-  /* A row of pieces that wraps onto a second line when the window is narrow. */
-  #hud .btns { display: flex; flex-wrap: wrap; justify-content: center; max-width: 96vw; }
+  /* Two fixed rows of seven (plan 13 has 14 pieces): at 1280 px the old wrapping bar reached
+     640 px wide and grew tall enough to sit on top of the goal panel, and a long name such as
+     "elevated belt" was cut by the 76 px button. A grid keeps both numbers predictable. */
+  #hud .btns { display: grid; grid-template-columns: repeat(7, 104px); gap: 5px 6px; }
   #hud .btn {
-    margin: 0 3px; padding: 4px 7px 5px; width: 76px; text-align: left; flex: 0 0 auto;
+    margin: 0; padding: 4px 7px 5px; width: 104px; text-align: left;
     border: 1px solid #22364a; border-radius: 6px; background: rgba(8, 16, 26, .88);
     color: #b9d5e8; font: 11px/1.3 Consolas, "Courier New", monospace; cursor: pointer;
   }
-  #hud .btn .n { display: block; color: #dbeefc; }
+  #hud .btn .n { display: block; color: #dbeefc; white-space: nowrap; }
   #hud .btn .r { display: block; color: #6f8ca3; font-size: 10px; white-space: normal; }
   #hud .btn.on { border-color: #6fc7f2; background: rgba(20, 48, 68, .92); }
   #hud .btn.dim { opacity: .45; }

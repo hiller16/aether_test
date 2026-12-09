@@ -39,7 +39,7 @@
   function makeAssets(sim) {
     const specs = M.makePartSpecs();
     const comb = M.buildCombined(specs);
-    const island = M.buildIsland(sim.s.terrainH, GX, GY, sim.s.noisePerm);
+    const island = M.buildIsland(sim.s.terrainH, GX, GY, sim.s.noisePerm, null, sim.s.terrainTag);
     // The shell is rebuilt whenever the world is replaced (a level load), so reserve room for it
     // instead of shipping a new buffer: twice the boot island is well over what any of the
     // worlds needs (mesh.js keeps the heights at 1..4).
@@ -75,7 +75,7 @@
   // into the reserved array. Returns the new vertex count, or 0 when the shell does not fit.
   function refreshIsland(ren) {
     const s = ren.store;
-    const r = M.buildIsland(s.terrainH, GX, GY, s.noisePerm, ren.islandBuf);
+    const r = M.buildIsland(s.terrainH, GX, GY, s.noisePerm, ren.islandBuf, s.terrainTag);
     if (r.overflow || r.count > ren.islandCap) return 0;
     // The fifth argument counts elements, not bytes - the same form the instance uploads below use.
     ren.gpu.device.queue.writeBuffer(ren.gpu.geomBuf, ren.islandBase * M.VERT_FLOATS * 4,
@@ -321,6 +321,26 @@
   }
 
   // ---- uniforms ----------------------------------------------------------------
+  // Where the first instance of a part ended up in the world (x, y, z) or null. The acceptance
+  // probes use this instead of assuming where a scene placed a building: R08 measures the bloom
+  // around the reactor core, and the core is only in the instance list if a reactor is standing.
+  function partAnchor(r, partId) {
+    const base = r.gpu.partBase[partId], a = r.store.partInst;
+    for (let i = 0; i < r.nParts; i++) {
+      const o = i * IFLOATS;
+      if (a[o + 8] === base) return [a[o], a[o + 1], a[o + 2]];
+    }
+    return null;
+  }
+
+  // The first cell holding a building of that kind, straight out of the machine list. A scene
+  // builder may have written cellKind itself, so this is more reliable than a cached cell.
+  function findCell(r, kind) {
+    const s = r.store, lm = s.listMachine, n = s.listCount[2];
+    for (let i = 0; i < n; i++) if ((s.cellKind[lm[i]] & 15) === kind) return lm[i];
+    return -1;
+  }
+
   function uploadScene(r, cam, time) {
     const gpu = r.gpu, sc = gpu.scene;
     sc.set(cam.viewProj, 0);
@@ -464,6 +484,7 @@
   const RENDER = {
     makeAssets: makeAssets, attach: attach, frame: frame, snapshotPrev: snapshotPrev,
     refreshIsland: refreshIsland, islandStamp: islandStamp,
+    partAnchor: partAnchor, findCell: findCell,
     setGhostTint: setGhostTint, BASE_Z: BASE_Z, ITEM_LIFT: ITEM_LIFT
   };
   AF.RENDER = RENDER;

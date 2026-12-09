@@ -148,7 +148,9 @@
       const kind = opts.palette[i];
       const b = add(doc, 'button', 'btn', btnRow);
       b.type = 'button';
-      add(doc, 'span', 'n', b).textContent = (KEYS[i] ? KEYS[i] + '  ' : '') + opts.names[i];
+      const short = (opts.shorts && opts.shorts[i]) || opts.names[i];
+      add(doc, 'span', 'n', b).textContent = (KEYS[i] ? KEYS[i] + '  ' : '') + short;
+      b.title = opts.names[i];                   // the full name is one hover away
       subs.push(add(doc, 'span', 'r', b, 'btn.' + i));
       subs[i].textContent = recipeText(kind);
       buttons.push(b);

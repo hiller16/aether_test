@@ -79,6 +79,22 @@ function docChecks(plan, accept, review) {
   add('self-review lists at least 12 findings', findings >= 12, findings + ' findings');
 }
 
+// The version string in the delivered file is the milestone the project is working on, taken from
+// the newest docs/plans/0N-mK-*.md. It sat at 0.0.0-m2 for four milestones, which is what M6 was
+// asked to fix, so the two are now checked against each other.
+function versionChecks(ns, planFiles) {
+  const declared = /AF\.VERSION = '(\d+\.\d+\.\d+)-m(\d+)'/.exec(ns);
+  let newest = 0, from = '';
+  for (const f of planFiles) {
+    const m = /-m(\d+)-/.exec(f);
+    if (m && Number(m[1]) > newest) { newest = Number(m[1]); from = f; }
+  }
+  add('the version string follows the milestone',
+    !!declared && Number(declared[2]) === newest && newest > 0,
+    declared ? declared[1] + '-m' + declared[2] + ' vs ' + from + ' (m' + newest + ')'
+      : 'no AF VERSION x.y.z-mN in src/ns.js');
+}
+
 // ---------- the SoA table in the plan is the table in src/layout.js ----------
 function layoutChecks(plan, L) {
   const rows = tableRows(section(plan, /^## 5\. SoA/m), 'array').filter(r => r[4]);
@@ -203,6 +219,8 @@ function allocChecks() {
   const review = fs.existsSync(REVIEW) ? fs.readFileSync(REVIEW, 'utf8') : '';
 
   docChecks(plan, accept, review);
+  versionChecks(fs.readFileSync(path.join(ROOT, 'src', 'ns.js'), 'utf8'),
+    fs.readdirSync(path.join(ROOT, 'docs', 'plans')));
   layoutChecks(plan, L);
   pipelineChecks(plan);
 

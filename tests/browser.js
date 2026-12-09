@@ -51,14 +51,24 @@ function annulus(im, cx, cy, r0, r1) {
   return { m: n ? s / n : 0, n: n };
 }
 
-// the pixel bloom moves the most: the anchor the halo is measured around
-function bloomAnchor(on, off) {
-  let bi = 0, best = -1;
+// The reactor core glows 0.94 world units above the position its instance was written at: the
+// sphere is authored 0.78 over the part origin and the reactor scales it by 1.2 (mesh.js PART.CORE).
+const CORE_LIFT = 0.94;
+
+// the pixel bloom moves the most inside a search disc around a point given in image pixels:
+// the anchor the halo is measured around. The disc is what keeps R08 honest - the caller points it
+// at the emitter the scene actually has, so a bright something else cannot become the anchor.
+function bloomAnchor(on, off, cx, cy, r) {
+  let bi = -1, best = -1;
   for (let i = 0; i < on.L.length; i++) {
+    const x = i % on.w, y = (i / on.w) | 0;
+    if (Math.hypot(x - cx, y - cy) > r) continue;
     const d = on.L[i] - off.L[i];
     if (d > best) { best = d; bi = i; }
   }
-  return { x: bi % on.w, y: (bi / on.w) | 0, d: best };
+  if (bi < 0) return null;
+  const ax = bi % on.w, ay = (bi / on.w) | 0;
+  return { x: ax, y: ay, d: best, fromWanted: Math.hypot(ax - cx, ay - cy) };
 }
 
 function frameDiff(a, b) {
@@ -200,34 +210,74 @@ async function run(add, opts) {
       (residue * 100).toFixed(2) + '% between two unshadowed frames');
 
     // ---- R08 bloom lights the area around the reactor core ----------------------------
-    // frame the reactor so the glow has a background of its own to be measured against
-    await js('var c=__aether.debug.cam;c.yaw=150;c.pitch=24;c.dist=9;c.tx=15.5;c.ty=8.5;c.tz=3.9;'
-      + 'c.sYaw=c.yaw;c.sPitch=c.pitch;c.sDist=c.dist;c.sTx=c.tx;c.sTy=c.ty;1');
-    await cdp.sleep(500);
-    const blOn = await shot('r08-bloom');
-    await js('__aether.debug.ren.bloomOn=0;1');
-    await cdp.sleep(400);
-    const blOff = await shot('r08-nobloom');
-    await js('__aether.debug.ren.bloomOn=1;' + POSE);
-    await cdp.sleep(400);
-    const anch = bloomAnchor(blOn, blOff);
-    const nearOn = annulus(blOn, anch.x, anch.y, 0, 14), nearOff = annulus(blOff, anch.x, anch.y, 0, 14);
-    const midOn = annulus(blOn, anch.x, anch.y, 14, 40), midOff = annulus(blOff, anch.x, anch.y, 14, 40);
-    const farOn = annulus(blOn, anch.x, anch.y, 40, 90), farOff = annulus(blOff, anch.x, anch.y, 40, 90);
+    // R08 builds the scene it measures. The hook pins what the core emissive reads (its
+    // temperature, the overheat latch, and the clock the glow pulses with) and hands back the core
+    // it found in the instance list, so the rings below sit on the thing that is actually lighting
+    // the frame. Measuring around the brightest delta in the whole picture used to land on a
+    // pixel with no emitter behind it once the world had been running a while, which is what made
+    // this row red inside --full and green on its own.
+    const sc8 = JSON.parse(await js('JSON.stringify(__aether.bloomScene(72) || {})'));
+    await cdp.sleep(400);            // a reactor the hook had to build needs one frame to be drawn
+    const core8 = JSON.parse(await js('JSON.stringify(__aether.coreAnchor())')) || null;
+    let blOn = null, blOn0 = null, blOff = null, anch = null, px8 = 0, py8 = 0;
+    if (core8) {
+      // The core sphere is authored 0.78 above its part origin and the instance scales it by 1.2,
+      // so the glowing ball sits CORE_LIFT world units above the instance position.
+      const z8 = core8[2] + CORE_LIFT;
+      await js('var c=__aether.debug.cam;c.yaw=150;c.pitch=24;c.dist=9;c.tx=' + core8[0].toFixed(3) +
+        ';c.ty=' + core8[1].toFixed(3) + ';c.tz=' + z8.toFixed(3) +
+        ';c.sYaw=c.yaw;c.sPitch=c.pitch;c.sDist=c.dist;c.sTx=c.tx;c.sTy=c.ty;c.sTz=c.tz;' +
+        '__aether.field.live(0);1');          // a still field: the two frames differ by bloom only
+      await cdp.sleep(600);
+      blOn0 = await shot('r08-bloom');
+      // Project while the camera still looks at the core: the centre of the picture is where the
+      // emitter has to be, so this is also what the anchor gets aimed at.
+      const size8 = JSON.parse(await js('JSON.stringify([document.getElementById("view").clientWidth,'
+        + 'document.getElementById("view").clientHeight])'));
+      const p8 = (await js('__aether.project(' + core8[0] + ',' + core8[1] + ',' + z8.toFixed(3) + ')')).split(',');
+      px8 = Number(p8[0]) * blOn0.w / (size8[0] || blOn0.w);
+      py8 = Number(p8[1]) * blOn0.h / (size8[1] || blOn0.h);
+      if (!isFinite(px8) || !isFinite(py8) || px8 <= 0 || py8 <= 0 || px8 >= blOn0.w ||
+        py8 >= blOn0.h) { px8 = blOn0.w / 2; py8 = blOn0.h / 2; }   // the camera looks at the core
+      blOn = blOn0; blOn0 = null;
+      await js('__aether.debug.ren.bloomOn=0;1');
+      await cdp.sleep(400);
+      blOff = await shot('r08-nobloom');
+      await js('__aether.debug.ren.bloomOn=1;__aether.field.live(1);' + POSE);
+      await cdp.sleep(400);
+      anch = bloomAnchor(blOn, blOff, px8, py8, 140);
+    }
+    add('R08 the bloom scene brings its own glowing reactor',
+      !!core8 && sc8.temp > 60 && (sc8.flags & 1) === 0 && !!anch && anch.d > 0.06 &&
+      anch.fromWanted <= 100,
+      core8 ? 'reactor cell ' + sc8.cell + ' at ' + core8.map((v) => v.toFixed(2)).join(',') +
+        ', ' + sc8.temp + ' C, flags ' + sc8.flags + ', pulse time ' + Number(sc8.time).toFixed(3) +
+        ': core projects to ' + px8.toFixed(0) + ',' + py8.toFixed(0) +
+        ', strongest lift ' + anch.x + ',' + anch.y + ' (+' + (anch.d * 255).toFixed(0) +
+        '/255, ' + anch.fromWanted.toFixed(0) + ' px away)'
+        : 'no reactor core in the instance list (' + JSON.stringify(sc8) + ')');
+    const nearOn = anch ? annulus(blOn, anch.x, anch.y, 0, 14) : { m: 0, n: 0 };
+    const nearOff = anch ? annulus(blOff, anch.x, anch.y, 0, 14) : { m: 0, n: 0 };
+    const midOn = anch ? annulus(blOn, anch.x, anch.y, 14, 40) : { m: 0, n: 0 };
+    const midOff = anch ? annulus(blOff, anch.x, anch.y, 14, 40) : { m: 0, n: 0 };
+    const farOn = anch ? annulus(blOn, anch.x, anch.y, 40, 90) : { m: 0, n: 0 };
+    const farOff = anch ? annulus(blOff, anch.x, anch.y, 40, 90) : { m: 0, n: 0 };
     let changed = 0;
-    for (let i = 0; i < blOn.L.length; i++) if (blOn.L[i] - blOff.L[i] > 0.02) changed++;
+    if (anch) for (let i = 0; i < blOn.L.length; i++) if (blOn.L[i] - blOff.L[i] > 0.02) changed++;
     const meanLuma = (im) => { let s = 0; for (let i = 0; i < im.L.length; i++) s += im.L[i]; return s / im.L.length; };
     add('R08 bloom spreads light past the emissive part: 1.35x near, 1.12x at 14-40 px',
       nearOff.m > 0 && midOff.m > 0 && nearOn.m / nearOff.m >= 1.35 &&
       midOn.m / midOff.m >= 1.12 && changed >= 4000,
-      'anchor ' + anch.x + ',' + anch.y + ' (+' + (anch.d * 255).toFixed(0) + ', ' + changed +
+      'anchor ' + (anch ? anch.x + ',' + anch.y : 'none') + ' (' + changed +
       ' px lifted): near ' + (nearOff.m * 255).toFixed(1) + '->' + (nearOn.m * 255).toFixed(1) +
-      ' (' + (nearOn.m / nearOff.m).toFixed(2) + 'x), mid ' + (midOff.m * 255).toFixed(1) + '->' +
-      (midOn.m * 255).toFixed(1) + ' (' + (midOn.m / midOff.m).toFixed(2) + 'x), far ' +
-      (farOn.m / farOff.m).toFixed(2) + 'x');
+      ' (' + (nearOff.m > 0 ? (nearOn.m / nearOff.m).toFixed(2) : '0') + 'x), mid ' +
+      (midOff.m * 255).toFixed(1) + '->' + (midOn.m * 255).toFixed(1) + ' (' +
+      (midOff.m > 0 ? (midOn.m / midOff.m).toFixed(2) : '0') + 'x), far ' +
+      (farOff.m > 0 ? (farOn.m / farOff.m).toFixed(2) : '0') + 'x');
     add('R08 bloom is a halo, not a veil: the frame mean rises less than 6%',
-      meanLuma(blOff) > 0 && meanLuma(blOn) / meanLuma(blOff) < 1.06,
-      (meanLuma(blOff) * 255).toFixed(1) + ' -> ' + (meanLuma(blOn) * 255).toFixed(1));
+      anch && meanLuma(blOff) > 0 && meanLuma(blOn) / meanLuma(blOff) < 1.06,
+      anch ? (meanLuma(blOff) * 255).toFixed(1) + ' -> ' + (meanLuma(blOn) * 255).toFixed(1)
+        : 'no bloom pair measured');
 
     // ---- R12 picking snaps to the right voxel at every height --------------------------
     // Expected hits were confirmed against the showcase world with _scratch/probe.js. The

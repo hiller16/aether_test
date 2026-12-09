@@ -14,6 +14,10 @@
     K.MINE, K.FURNACE, K.FORGE, K.PIPE, K.PUMP, K.REACTOR, K.PORTAL];
   const NAMES = ['belt', 'ramp belt', 'elevated belt', 'splitter', 'merger', 'drop tube', 'lift',
     'miner', 'furnace', 'forge', 'pipe', 'pump', 'reactor', 'portal'];
+  // The build bar shows the short form so a button never has to cut a name in half; the full name
+  // stays in the selection line, in the tooltip and in the status readout.
+  const SHORTS = ['belt', 'ramp', 'elevated', 'splitter', 'merger', 'drop tube', 'lift',
+    'miner', 'furnace', 'forge', 'pipe', 'pump', 'reactor', 'portal'];
   const REASONS = ['ok', 'occupied', 'outside', 'too high', 'no support',
     'needs an ore vein', 'needs a spring or geyser', 'reactor already placed', 'nothing to remove'];
 
@@ -79,6 +83,65 @@
     // as soon as every condition of the level is met. Returns the tick it stopped at.
     fastForward: function (n, ops) { return fastForward(n | 0, ops); },
 
+    // R08 (docs/acceptance.md) measures the bloom around a reactor core, so it needs one that is
+    // definitely glowing instead of whatever the earlier checks left in the world. Pin the two
+    // inputs the core emissive reads - its temperature and the overheat latch - plus the clock the
+    // glow pulses with, then freeze. Returns the core's world position from the instance list, so
+    // the camera and the measurement rings sit on the thing that is actually lighting the frame.
+    bloomScene: function (temp) {
+      if (!sim || !ren) return null;
+      const s = sim.s;
+      let c = AF.RENDER.findCell(ren, K.REACTOR);
+      if (c < 0) {                        // a world without one gets it built here
+        const spot = D.cellOf(16, 16, AF.GRID.surfaceZ(s, D.cellOf(16, 16, 0)));
+        if (!AF.SIM.build(sim, spot, K.REACTOR, 0)) return null;
+        c = spot;
+      }
+      api.freeze = 1;                    // no tick may move the state between the two frames
+      s.cellTemp[c] = temp > 0 ? temp : 72;
+      s.cellFlags[c] &= ~AF.SIM.FLAG.OVERHEAT;
+      gameT = (Math.PI / 2 + Math.PI * 2) / 3.1;   // the pulse at its brightest, then stopped
+      AF.RENDER.snapshotPrev(ren);
+      AF.FIELD.upload(gpu.field, sim.s);
+      return { cell: c, temp: s.cellTemp[c], flags: s.cellFlags[c], time: gameT,
+        core: AF.RENDER.partAnchor(ren, AF.MESH.PART.CORE) };
+    },
+    // The instance position of the reactor core (null when none is standing). Read one frame after
+    // bloomScene, because a core built there only reaches the instance list on the next frame.
+    coreAnchor: function () {
+      return ren ? AF.RENDER.partAnchor(ren, AF.MESH.PART.CORE) : null;
+    },
+    // One cell of every resource the world has, plus a plain grass cell to compare it with, as
+    // world positions on top of the deck. The interface check uses these to prove the ore field,
+    // the geysers and the springs can be told apart on screen.
+    resourceCells: function () {
+      if (!sim) return null;
+      const s = sim.s, ZS = L.GRID_X * L.GRID_Y, out = {};
+      const TAG = D.TAG;
+      const first = (tag) => {
+        for (let i = 0; i < ZS; i++) {
+          if (s.terrainTag[i] === tag) {
+            return [i % L.GRID_X + 0.5, ((i / L.GRID_X) | 0) + 0.5, s.terrainH[i]];
+          }
+        }
+        return null;
+      };
+      out[TAG.VEIN] = first(TAG.VEIN);
+      out[TAG.GEYSER] = first(TAG.GEYSER);
+      out[TAG.SPRING] = first(TAG.SPRING);
+      out[TAG.PLAIN] = null;
+      for (let y = 6; y < 26 && !out[TAG.PLAIN]; y++) {
+        for (let x = 6; x < 26; x++) {
+          const i = y * L.GRID_X + x;
+          if (s.terrainTag[i] === TAG.PLAIN) {
+            out[TAG.PLAIN] = [x + 0.5, y + 0.5, s.terrainH[i]];
+            break;
+          }
+        }
+      }
+      return out;
+    },
+
     // Test hooks: world to canvas pixels and canvas NDC to a build cell. Both allocate a
     // string, which is fine because the frame path never calls them.
     project: function (x, y, z) {
@@ -143,6 +206,9 @@
     if (!sim) return 0;
     const lv = LV.loadLevel(sim, n | 0);
     api.level = lv.id;
+    // The status line names the world that is loaded, so a level change shows up top left too
+    // (it used to keep whatever the address bar asked for at boot).
+    api.scene = 'level ' + lv.id;
     gameT = 0; acc = 0;
     if (hud) {
       HUD.hidePanel(hud);
@@ -625,7 +691,8 @@
       for (let i = 0; i < warm; i++) AF.SIM.step(sim);
       bindInput();
       // The interface exists once the world does: every node it will ever own is made here.
-      hud = HUD.create(document, { palette: PALETTE, names: NAMES, onPick: function (i) { slot = i; } });
+      hud = HUD.create(document, { palette: PALETTE, names: NAMES, shorts: SHORTS,
+        onPick: function (i) { slot = i; } });
       HUD.show(hud, 1);
       // Sound is built the same way as the interface: every node at boot, before the first frame,
       // so playing anything afterwards only moves a gain or a frequency (Z06).

@@ -458,12 +458,17 @@
   // identical (no cracks) while still reading as hand hewn rock.
   // Materials: 5 grass on the deck, 4 rock on the cliffs, 11 pale stone on the underside.
   const ISLAND_TOP = 5, ISLAND_SIDE = 4, ISLAND_BOTTOM = 11;
+  // A resource column wears the colour of what it holds, indexed by TAG: ore vein = 6 (rust),
+  // aether geyser = 8 (glows), cloud spring = 9 (pale water). The tutorial says "build a miner on
+  // the ore field", so the field has to be readable from the air; the palette already carries
+  // these, which keeps the material block and the draw call count untouched.
+  const DECK_MAT = new Int32Array([ISLAND_TOP, 6, 8, 9]);
   // `out` (optional) is a Float32Array the caller owns, wide enough for the shell: the boot path
   // leaves it out and gets an array of its own, a level reload passes one in and only has to
   // report `count`. Heights are clamped to 1..4 by genWorld, so a shell never needs more than
   // gx*gy*(12 + 24*4) vertices; render reserves twice the boot island, which is well above that
   // for the worlds the page can show (measured: 14.7k boot, 15.8k for levels 1..3).
-  function buildIsland(terrainH, gx, gy, perm, out) {
+  function buildIsland(terrainH, gx, gy, perm, out, tag) {
     const b = out ? new FixedBuilder(out) : new Builder();
     const solid = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < gx && y < gy &&
       z < terrainH[y * gx + x];
@@ -479,11 +484,13 @@
     for (let y = 0; y < gy; y++) {
       for (let x = 0; x < gx; x++) {
         const h = terrainH[y * gx + x];
+        const tg = tag ? tag[y * gx + x] : 0;
+        const deck = tg > 0 && tg < DECK_MAT.length ? DECK_MAT[tg] : ISLAND_TOP;
         for (let z = 0; z < h; z++) {
           if (z + 1 >= h) {                            // deck
             corner(x, y, z + 1, A); corner(x + 1, y, z + 1, B);
             corner(x + 1, y + 1, z + 1, C); corner(x, y + 1, z + 1, E);
-            quad(b, A, B, C, E, ISLAND_TOP, 0.55);
+            quad(b, A, B, C, E, deck, 0.55);
           }
           if (z === 0) {                               // underside, seen from the cloud sea
             corner(x, y, z, A); corner(x + 1, y, z, B);
