@@ -14,7 +14,7 @@ M6 打磨與效能。交付檔 `aether/dist/index.html`。
 | 第三方 | 0 個引用（無 script src／link／fetch／css `url()`；引擎關鍵字掃描 0 命中） |
 | 網路請求 | `file://` 開檔 1 個請求（就是自己） |
 | 模組 | 18 個 `src/*.js` + 8 個 `src/shaders/*.wgsl`，由 `src/manifest.json` 按序組裝 |
-| 每幀 | 19 次 draw call（展示場景，含粒子池那一次；游標下有放置預覽時 20）、3 個 compute pass（場模擬 4 次 dispatch），門檻 30 |
+| 每幀 | 19 次 draw call（展示場景，含粒子池那一次；游標下有放置預覽時 20）、4 個 compute pass／4 次 dispatch（`fluidStep` ×2、`heatStep`、`emit`），draw call 門檻 30 |
 | 每幀配置 | 0：所有陣列開機由 `AF.LAYOUT.alloc` 配好，模擬＋渲染 13.13 MiB |
 | 自動驗收 | `npm test` 122 條（不含瀏覽器）；`node tests/verify.js --full` 172 條 |
 | 版本字串 | `0.0.0-m6`，由 `tests/verify.js` 對 `docs/plans/` 最新里程碑釘住 |
@@ -25,12 +25,12 @@ M6 打磨與效能。交付檔 `aether/dist/index.html`。
   （`sim.js`）、整數 tick 的配方進度與成品守恆、熱模型（環境 20 °C、熔爐／鍛造機／反應爐各有
   切斷溫度）、流體解（N 格管連到匯是 `N+1` 條邊，解析解 `min(CAP, P/(N+1))`）、xorshift32 PRNG、
   `stateHash`、命令日誌與關鍵幀（`KF_BYTES` 376,912 B／幀）。
-- **M2 基本渲染**：手寫線代＋程序化幾何（25 個零件共用一份 index buffer，多餘的索引塌到最後一個
+- **M2 基本渲染**：手寫線代＋程序化幾何（零件共用一份 index buffer，多餘的索引塌到最後一個
   頂點）、浮空島外殼（只有貼著空氣的面輸出，角點用 perlin 位移所以共用的角不會裂開）、
   4 張程序化紋理、陰影＋depth prepass＋MSAA、bloom、雲海、PBR 與程序化天空。
-- **M3 GPU 場模擬**：`field.wgsl` 三個 compute pass（熱擴散、流體穩定、注入／衰減）讀 CPU 每 tick
-  上傳的機器狀態，渲染端與熱扭曲 pass 直接讀場，所以機器的亮與暗不是 CPU 逐格算出來的。
-- **M4 倒帶與藍圖**：按住 Z 以 8.99× 實速倒退（關鍵幀＋重播，命令環是高水位雙游標），
+- **M3 GPU 場模擬**：`field.wgsl` 四個 compute pass（`fluidStep` 兩個 substep、`heatStep`、`emit`）
+  讀 CPU 每 tick 上傳的機器狀態，渲染端與熱扭曲 pass 直接讀場，所以機器的亮與暗不是 CPU 逐格算出來的。
+- **M4 倒帶與藍圖**：按住 Z 以 9.00× 實速倒退（關鍵幀＋重播，命令環是高水位雙游標），
   `B` 框選 5×4 共 18 件、轉 90°、貼上；貼上是 N 筆 `BUILD`，所以倒帶／分叉不需要特別路徑。
 - **M5 關卡與介面**：三關資料（`level.js`：目標、教學文、地形整形、面板欄位）、HUD 五區塊、
   音效圖（開機建好 34 節點、8 個永久 voice 的共用池）、開機就是關卡 1。
@@ -41,7 +41,7 @@ M6 打磨與效能。交付檔 `aether/dist/index.html`。
 
 **三關**（`tests/logic.js` 的腳本把每一關打到 100%，Node 與頁面雙環境）
 
-| 關卡 | 目標 | 過關耗时（遊戲秒） | 备注 |
+| 關卡 | 目標 | 過關耗時（遊戲秒） | 備註 |
 |---|---|---|---|
 | 1 Ore and Plate | 20 plate／300 s | **56.1 s** | 17 件建築、峰值 56.3 °C、倒帶 3 次 |
 | 2 Up and Split | 12 core／420 s | **71.1 s** | 用到分流器、兩層高度（45.5 °C 峰值） |
@@ -116,7 +116,7 @@ warm-up 30 s 丟棄後 3 × 60 s，取 max(CPU,GPU) 逐 run 百分位再取三�
 
 - **場是視覺層，不是模擬層**：熱與流體的「遊戲規則」在 CPU（可倒帶、可 hash），GPU 場只負責
   把相鄰格子的亮度和扭曲接起來。倒帶不需要回滾任何 compute 狀態。
-- **粒子只有視覺**：不参与物流或熱模型，所以倒帶、存檔、hash 都不用在狀態裡帶它。
+- **粒子只有視覺**：不參與物流或熱模型，所以倒帶、存檔、hash 都不用在狀態裡帶它。
 - **貼上藍圖 = N 筆 BUILD**：沒有複合命令，代價是日誌條目多一點，好處是倒帶／分叉自動正確。
 - **音效開機建好整張圖**：因為 `AudioContext.resume()` 在無頭機台上永不 resolve，播放只做包絡，
   所以新建節點數天然是 0（代價是 34 個節點從開機就存在）。

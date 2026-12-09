@@ -530,7 +530,7 @@ WP4 timestamp 與 P 組 → WP5 文件）。門檻一律以 `f582789`（核准�
 |---|---|
 | `node tools/build.js` | raw 323,863 B（gzip 99,345 B）、min 167,834 B（min+gzip 60,002 B） |
 | `npm test`（`node tests/verify.js`） | **122/122**（含 `the version string follows the milestone`、W12 拒絕碼 1／2／4、hotscan 0 命中） |
-| `node tests/verify.js --full`（乾淨副本，連跑 3 次） | **172/172 / 172/172 / 172/172**，R08 三條每次都綠、數字完全一致（近環 2.47×、中環 1.67×、遠環 1.15×、全圖 159.3→160.1、錨點離投影 16 px），每次約 211 s |
+| `node tests/verify.js --full`（乾淨副本，連跑 3 次） | **172/172 / 172/172 / 172/172**，R08 三條每次都綠、數字完全一致（近環 2.47×、中環 1.67×、遠環 1.15×、全圖 159.3→160.1／160.2、錨點離投影 16 px），每次約 210 s。在要打上 `aether-m6` 的那個 commit（`4d17ffc`）上重跑過一次，結果相同 |
 | `node tests/browser.js` | 22/22（R15 兩條在內） |
 | `node tests/hud.js` | 18/18（含建造列幾何、狀態列、資源格、開局選單與種子欄） |
 | `node tests/perf.js` | **7/7**：P01 讀回 100.0%、P02 3×60.3 s（13,848／13,828／13,869 幀）、P03 4.20 ms、P04 9.00 ms、P05 10.60 ms（最差單幀 41.80 ms）、P07 最差取樣 items 2946／pipes 302／machines 155／後處理全開、P08 30.01 ticks/s 與 0 追丟 |
@@ -546,7 +546,7 @@ WP4 timestamp 與 P 組 → WP5 文件）。門檻一律以 `f582789`（核准�
 - **Chromium 的 timestamp 有兩道門**：`timestamp-query` 要有、pass **內**蓋章還要有
   `chromium-experimental-timestamp-query-inside-passes`（`--enable-unsafe-webgpu` 才給）。
   第二道門不存在時只能蓋在 pass 外，而 pass 外的 `writeTimestamp` 量的是 encoder 邊界，不是這一幀。
-- **ring slot 要能自己還**：把結尾那蓋从 `enc.writeTimestamp`（encoder 層）搬到 `d.inner`（最後一個
+- **ring slot 要能自己還**：把結尾那一次蓋章從 `enc.writeTimestamp`（encoder 層）搬到 `d.inner`（最後一個
   pass 內）之後，「起頭蓋了、結尾沒蓋到」的 slot 必須主動 `state = 0` 還回去，否則環形 buffer 會卡死、
   讀回率掉到 0。
 - **`__aether.frames` 在 device lost 之後仍會繼續增加**：画面全黑但計數器照跑，所以「畫面有沒有東西」
@@ -563,7 +563,7 @@ WP4 timestamp 與 P 組 → WP5 文件）。門檻一律以 `f582789`（核准�
   因此以 Edge 優先）。同世代 Chromium 引擎，換 Chrome 只要設 `BROWSER` 環境變數重跑 `tests/perf.js`。
 - 音效仍需**人工開瀏覽器聽一次**（Z06 驗的是節點圖與共用 pool，音質不在自動驗收裡）。
 - 藍圖沒有「槽」、倒帶沒有時間軸 UI（不在 M6 範圍）。
-- 粒子只有視覺：不参与物流／熱模型，所以倒帶與存檔都不用在狀態裡帶它。
+- 粒子只有視覺：不參與物流／熱模型，所以倒帶與存檔都不用在狀態裡帶它。
 - 儀表板的 `gpu frame` 需要 `?ts=1` 才有數字（每 4 幀取一樣本，避免 mapAsync 變成每幀的工作）。
 - `docs/report.md` 已寫（最終報告：交付物、三關與 P 組實測、六個里程碑的踩坑、取捨與限制）；
   P 組若要換機台或換 Chrome 重跑，報告 §3 的表格要一起更新。
