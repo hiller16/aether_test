@@ -59,6 +59,25 @@
     background: rgba(6, 12, 20, .74); color: #cfe3f2;
     font: 12px/1.4 Consolas, "Courier New", monospace;
   }
+  /* The start menu (plan 13, M6): one card over the island. Next to the build bar it is the only
+     part of the interface that takes the mouse, so the seed box can be typed in. */
+  #hud .menu {
+    position: absolute; left: 50%; top: 32%; transform: translate(-50%, -50%);
+    width: 352px; padding: 10px 14px 12px; border: 1px solid #2c4257; border-radius: 9px;
+    background: rgba(6, 12, 20, .93); pointer-events: auto; white-space: nowrap;
+    font: 12px/1.5 Consolas, "Courier New", monospace;
+  }
+  #hud .menu .lvb {
+    display: block; width: 100%; margin: 4px 0 0; padding: 5px 9px; text-align: left;
+    border: 1px solid #22364a; border-radius: 6px; background: rgba(8, 16, 26, .88);
+    color: #dbeefc; font: 12px/1.4 Consolas, "Courier New", monospace; cursor: pointer;
+  }
+  #hud .menu .lvb:hover { border-color: #6fc7f2; background: rgba(20, 48, 68, .92); }
+  #hud .menu .seedrow { display: flex; align-items: center; gap: 8px; margin-top: 9px; }
+  #hud .menu .seed {
+    flex: 1 1 auto; min-width: 0; padding: 3px 7px; border: 1px solid #22364a; border-radius: 5px;
+    background: rgba(4, 9, 15, .9); color: #eaf6ff; font: 12px/1.4 Consolas, monospace;
+  }
   #boot {
     position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
     padding: 14px 22px; border: 1px solid #2c4257; border-radius: 8px;
@@ -516,6 +535,38 @@ fn fsCloud(@location(0) world : vec3f, @location(1) normal : vec3f,
     * (0.10 + 1.55 * a) * (0.45 + 1.05 * puff) * lit;
   let edge = 1.0 - clamp(fogDepth / 190.0, 0.0, 1.0);
   return vec4f(col, a * edge * (0.30 + 0.70 * puff));
+}
+
+// Particles (plan 11, R15): one billboard per live slot. vsCloud already turns the quad into a
+// camera facing puff and hands the kind over in matEm.x and the fade in matEm.y, so the pool only
+// needs its own colouring: smoke stays dark and grey, sparks and embers go past 1.0 so the bloom
+// threshold picks them up.
+@fragment
+fn fsParticle(@location(0) world : vec3f, @location(1) normal : vec3f,
+              @location(2) matEm : vec2f, @location(3) fogDepth : f32) -> @location(0) vec4f {
+  let p = normal.xy;
+  let r2 = dot(p, p) * 4.0;
+  let mask = clamp(1.0 - r2, 0.0, 1.0);
+  if (mask <= 0.0) { discard; }
+  let kind = u32(matEm.x);                      // 1 smoke, 2 spark, 3 dust, 4 ember
+  let fade = clamp(matEm.y, 0.0, 1.0);
+  var col = vec3f(0.42, 0.44, 0.48);
+  var alpha = 0.30 * fade;
+  if (kind == 2u) {                             // forge spark: white hot core, orange rim
+    col = mix(vec3f(4.2, 1.5, 0.35), vec3f(6.0, 4.4, 2.0), 1.0 - r2);
+    alpha = 0.95 * fade;
+  } else if (kind == 3u) {                      // mine dust
+    col = vec3f(0.62, 0.52, 0.40) * (0.8 + 0.4 * (1.0 - r2));
+    alpha = 0.22 * fade;
+  } else if (kind == 4u) {                      // reactor ember
+    col = mix(vec3f(0.35, 1.6, 2.4), vec3f(1.6, 3.2, 4.0), 1.0 - r2);
+    alpha = 0.70 * fade;
+  } else {                                      // furnace smoke, lit from above
+    col = mix(vec3f(0.20, 0.21, 0.24), vec3f(0.66, 0.68, 0.72), scene.sunDirPow.w * 0.35);
+  }
+  // smoke and dust wash out far away, the glowing kinds do not (WGSL has no ?: operator)
+  let edge = select(1.0, 1.0 - clamp(fogDepth / 160.0, 0.0, 1.0), kind == 1u || kind == 3u);
+  return vec4f(col * mask, alpha * mask * edge);
 }
 
 // Ghost preview: unlit, alpha blended, gently pulsing so it reads as a hologram.
@@ -2389,10 +2440,14 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // Replace the world with a level. Called at boot and by __aether.loadLevel(n); the sim is
   // expected to be either brand new or about to be rewarmed, so everything that is not terrain
   // goes back to zero, including the keyframe ring and the command journal.
-  function loadLevel(sim, n) {
+  // The optional third argument replaces the authored seed for the terrain noise and the item rng
+  // (the start menu offers it). The plateau, the resource cells and the portal stay where the
+  // level was drawn, so a new seed gives another island under the same tutorial.
+  function loadLevel(sim, n, seed) {
     const lv = LEVELS[n] || LEVELS[1], s = sim.s;
+    const sd = seed > 0 ? (seed | 0) : lv.seed;
     s.cellKind.fill(0);
-    G.genWorld(s, lv.seed);
+    G.genWorld(s, sd);
     for (let i = 0; i < lv.shape.length; i++) {
       const q = lv.shape[i];
       G.flatten(s, q[0], q[1], q[2], q[3], q[4]);
@@ -2401,7 +2456,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     stamp(s, lv);
     s.stats.fill(0);
     s.cellTemp.fill(D.AMB);
-    sim.tick = 0; sim.rng = lv.seed | 0; sim.seed = lv.seed;
+    sim.tick = 0; sim.rng = sd | 0; sim.seed = sd;
     sim.cmdWrite = 0; sim.cmdFirst = 0; sim.cmdTail = 0; sim.forked = 0;
     sim.kfHead = -1; sim.kfCount = 0;
     sim.reactorCell = -1; sim.portalCell = -1; sim.rebuilds = 0; sim.ticksDone = 0;
@@ -3045,11 +3100,12 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     DECK: 0, RAIL: 1, ROLLER: 2, PILLAR: 3, MINE_BASE: 4, DRILL: 5, FURN_BODY: 6,
     CHIMNEY: 7, MOUTH: 8, COIL: 9, PIPE: 10, PIPE_FLUID: 11, PUMP_BODY: 12, PISTON: 13,
     RING: 14, CORE: 15, PANE: 16, SPLIT_TOP: 17, MERG_TOP: 18, CHUTE: 19, LIFT_SHAFT: 20,
-    LIFT_CAR: 21, ROCK: 22, ITEM: 23, CLOUD: 24, COUNT: 25
+    LIFT_CAR: 21, ROCK: 22, ITEM: 23, CLOUD: 24, PUFF: 25, COUNT: 26
   };
   const PART_NAMES = ['deck', 'rail', 'roller', 'pillar', 'mine_base', 'drill', 'furn_body',
     'chimney', 'mouth', 'coil', 'pipe', 'pipe_fluid', 'pump_body', 'piston', 'ring', 'core',
-    'pane', 'split_top', 'merg_top', 'chute', 'lift_shaft', 'lift_car', 'rock', 'item', 'cloud'];
+    'pane', 'split_top', 'merg_top', 'chute', 'lift_shaft', 'lift_car', 'rock', 'item', 'cloud',
+    'puff'];
 
   // a roller: cylinder about +Y, so it can spin around the belt's sideways axis
   function roller(b, cx, cy, cz, len, r, n, m) {
@@ -3126,6 +3182,9 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     add(PART.ROCK, (x) => box(x, 0, 0, 0, 1, 1, 1, 0, 0));
     add(PART.ITEM, (x) => sphere(x, 0, 0, 0, 0.16, 0, 0));
     add(PART.CLOUD, (x) => quad(x, [-0.5, -0.5, 0], [0.5, -0.5, 0], [0.5, 0.5, 0], [-0.5, 0.5, 0], 0, 1));
+    // The particle billboard (R15): same authored quad as a cloud puff, own pipeline in gpu.js so
+    // the pool can be coloured and faded separately from the cloud sea.
+    add(PART.PUFF, (x) => quad(x, [-0.5, -0.5, 0], [0.5, -0.5, 0], [0.5, 0.5, 0], [-0.5, 0.5, 0], 0, 1));
     return specs;
   }
 
@@ -3403,6 +3462,167 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   };
   AF.MESH = MESH;
   if (typeof module !== 'undefined' && module.exports) module.exports = MESH;
+})();
+
+/* ---- src/particle.js ---- */
+(function () {
+  'use strict';
+  // The particle pool (plan 11, acceptance R15): one fixed pool of 1024 slots for the smoke of a
+  // furnace, the sparks of a forge and the embers of a reactor. Everything is allocated here once
+  // at boot; the frame path only writes into these arrays, so R15 can be answered with a count
+  // rather than with a memory profile.
+  //
+  // Slots are handed out from a free list, so the pool never moves and a slot that died is
+  // immediately reusable. Instances are written in the same 12 float layout every other drawn
+  // object uses (AF.LAYOUT.INSTANCE_BYTES), which means the particle draw reuses the billboard
+  // vertex shader and costs exactly one extra draw call in the scene pass.
+  const AF = globalThis.AF;
+  const P = AF.PRNG;
+  const MAX = 1024;
+  const IFLOATS = 12;
+  const K = AF.DEFS ? AF.DEFS.K : { FURNACE: 9, FORGE: 10, REACTOR: 13 };
+  // Which buildings let something rise off them: the ones with a heat model. The machine list of the
+  // simulation also carries belts and pipes, so the kind is checked instead of assumed.
+  const EMITS = new Uint8Array(16);
+  EMITS[K.FURNACE] = 1; EMITS[K.FORGE] = 1; EMITS[K.REACTOR] = 1;
+  // sim.updateHeat clears the PRODUCING flag again at the end of every tick, so the frame path
+  // cannot read it: a machine counts as working while it is mid cycle, or while its own heat model
+  // holds it well above the baseline a cold idle machine sits at.
+  const HOT_BASE = (AF.DEFS ? AF.DEFS.AMB : 20) + 25;
+  function working(s, c) {
+    return s.cellProg[c] !== 0 || s.cellTemp[c] > HOT_BASE;
+  }
+
+  // Emission kinds, carried to the shader in the material slot of the instance.
+  const SMOKE = 0, SPARK = 1, DUST = 2, EMBER = 3;
+  // A puff of smoke lives long, a spark is gone in a blink. None of them outlives a level.
+  const LIFE = new Float32Array([2.6, 0.7, 1.4, 1.1]);
+  const GROW = new Float32Array([0.9, -0.6, 0.5, -0.3]);
+  const RISE = new Float32Array([0.85, 1.6, 0.5, 1.9]);
+  const SPRAY = new Float32Array([0.20, 0.9, 0.25, 0.6]);
+
+  function create() {
+    const p = {
+      max: MAX, active: 0, spawned: 0, dropped: 0, rate: 45, acc: 0, cursor: 0, rng: 0x9e3779b9,
+      px: new Float32Array(MAX), py: new Float32Array(MAX), pz: new Float32Array(MAX),
+      vx: new Float32Array(MAX), vy: new Float32Array(MAX), vz: new Float32Array(MAX),
+      life: new Float32Array(MAX), span: new Float32Array(MAX),
+      size: new Float32Array(MAX), grow: new Float32Array(MAX),
+      kind: new Uint8Array(MAX), alive: new Uint8Array(MAX),
+      free: new Int32Array(MAX), freeTop: MAX,
+      inst: new Float32Array(MAX * IFLOATS)
+    };
+    for (let i = 0; i < MAX; i++) p.free[i] = MAX - 1 - i;   // slot 0 is handed out first
+    return p;
+  }
+
+  // Drop every particle: a level load must not carry smoke from the world that was just replaced.
+  function reset(p) {
+    if (!p) return;                     // a level load can happen before the pool is attached
+    p.active = 0; p.freeTop = MAX; p.acc = 0; p.cursor = 0; p.spawned = 0; p.dropped = 0;
+    for (let i = 0; i < MAX; i++) { p.alive[i] = 0; p.free[i] = MAX - 1 - i; }
+  }
+
+  // HOT-BEGIN emit, update and write run on every rendered frame (see tools/hotscan.js).
+  // One random [0,1) sample, written straight into p.u so nothing has to be returned.
+  function rand(p) {
+    p.rng = P.nextFloat(p.rng);
+    return P.out[0];
+  }
+
+  function spawn(p, x, y, z, kind) {
+    if (p.freeTop === 0) { p.dropped++; return -1; }
+    const i = p.free[--p.freeTop];
+    p.alive[i] = 1;
+    p.px[i] = x; p.py[i] = y; p.pz[i] = z;
+    p.vx[i] = (rand(p) - 0.5) * SPRAY[kind];
+    p.vy[i] = (rand(p) - 0.5) * SPRAY[kind];
+    p.vz[i] = RISE[kind] * (0.6 + 0.8 * rand(p));
+    p.span[i] = LIFE[kind] * (0.75 + 0.5 * rand(p));
+    p.life[i] = p.span[i];
+    p.size[i] = kind === SPARK ? 0.07 : 0.16 + 0.12 * rand(p);
+    p.kind[i] = kind;
+    p.active++; p.spawned++;
+    return i;
+  }
+
+  // Walk the machine list from a cursor and emit from the next machine that is actually working,
+  // so the puff appears across the whole world instead of always at the first cell.
+  function emit(p, s, dt) {
+    const n = s.listCount[2];
+    if (p.rate <= 0 || n === 0 || dt <= 0) { p.acc = 0; return 0; }
+    p.acc += p.rate * dt;                       // rate is particles per second of game clock
+    let made = 0;
+    while (p.acc >= 1) {
+      p.acc -= 1;
+      // Look in at most 24 list entries: a world where nothing works emits nothing, and a busy
+      // world never pays for a full scan per particle.
+      let c = -1, tries = n < 24 ? n : 24;
+      while (tries-- > 0) {
+        p.cursor = (p.cursor + 1) % n;
+        c = s.listMachine[p.cursor];
+        if (EMITS[s.cellKind[c] & 15] === 1 && working(s, c)) break;
+        c = -1;
+      }
+      if (c < 0) { p.acc = 0; break; }
+      const k = s.cellKind[c] & 15;
+      const x = (c % AF.LAYOUT.GRID_X) + 0.5 + (rand(p) - 0.5) * 0.3;
+      const y = (((c / AF.LAYOUT.GRID_X) | 0) % AF.LAYOUT.GRID_Y) + 0.5 + (rand(p) - 0.5) * 0.3;
+      const z = ((c / (AF.LAYOUT.GRID_X * AF.LAYOUT.GRID_Y)) | 0) + 1.05;
+      if (k === K.FORGE) spawn(p, x, y, z, rand(p) < 0.75 ? SPARK : EMBER);
+      else if (k === K.REACTOR) spawn(p, x, y, z + 0.35, EMBER);
+      else spawn(p, x, y, z, rand(p) < 0.8 ? SMOKE : EMBER);
+      made++;
+      if (made >= 6) { p.acc = 0; break; }      // a long frame must not stampede the pool
+    }
+    return made;
+  }
+
+  // dt is the game clock, so a frozen world freezes the smoke with everything else (R13).
+  function update(p, dt) {
+    if (dt <= 0) return p.active;
+    const drag = 1 - 0.6 * dt;
+    for (let i = 0; i < MAX; i++) {
+      if (p.alive[i] === 0) continue;
+      const l = p.life[i] - dt;
+      if (l <= 0) { p.alive[i] = 0; p.active--; p.free[p.freeTop++] = i; continue; }
+      p.life[i] = l;
+      const k = p.kind[i];
+      p.vz[i] += (k === SPARK || k === EMBER ? -2.2 : 0.35) * dt;
+      p.vx[i] *= drag; p.vy[i] *= drag;
+      p.px[i] += p.vx[i] * dt; p.py[i] += p.vy[i] * dt; p.pz[i] += p.vz[i] * dt;
+    }
+    return p.active;
+  }
+
+  // Fill the instance buffer with the live particles. matEm.x of the shader carries the kind and
+  // matEm.y the fade, so the fragment stage can pick a colour and an opacity without a table.
+  function write(p, a, partBase) {
+    let n = 0;
+    for (let i = 0; i < MAX; i++) {
+      if (p.alive[i] === 0) continue;
+      const f = p.life[i] / p.span[i];
+      const k = p.kind[i];
+      const size = p.size[i] + GROW[k] * (1 - f);
+      const o = n * IFLOATS;
+      a[o] = p.px[i]; a[o + 1] = p.py[i]; a[o + 2] = p.pz[i];
+      a[o + 3] = size < 0.01 ? 0.01 : size;
+      a[o + 4] = 0; a[o + 5] = 0; a[o + 6] = 0; a[o + 7] = 1;
+      a[o + 8] = partBase; a[o + 9] = 0;
+      a[o + 10] = k === SPARK ? f : (f > 0.75 ? (1 - f) * 4 : f * 1.33);   // fade in, then out
+      a[o + 11] = k + 1;
+      n++;
+    }
+    return n;
+  }
+  // HOT-END
+
+  const PARTICLE = {
+    create: create, reset: reset, emit: emit, update: update, write: write, spawn: spawn,
+    MAX: MAX, SMOKE: SMOKE, SPARK: SPARK, DUST: DUST, EMBER: EMBER
+  };
+  AF.PARTICLE = PARTICLE;
+  if (typeof module !== 'undefined' && module.exports) module.exports = PARTICLE;
 })();
 
 /* ---- src/camera.js ---- */
@@ -3975,6 +4195,9 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       opaque: mk('pbr', 'vsParts', 'fsPbr', [HDR], depthState, true),
       rock: mk('pbr', 'vsRock', 'fsPbr', [HDR], depthState, true),
       cloud: mk('pbr', 'vsCloud', 'fsCloud', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
+      // R15: the particle pool reuses the billboard vertex shader of the cloud sea and brings its
+      // own fragment stage, so the pool costs one pipeline and one draw call and nothing else.
+      particles: mk('pbr', 'vsCloud', 'fsParticle', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
       ghost: mk('pbr', 'vsParts', 'fsGhost', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
       sky: mk('sky', 'vsSky', 'fsSky', [HDR], undefined, true, false),
       bloomBright: mk('bloom', 'vsFs', 'fsBright', [HALF], undefined, false, false),
@@ -4596,6 +4819,14 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     gpu.bufGhost = device.createBuffer({
       size: r.parts.perKind * L.INSTANCE_BYTES, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
     });
+    // The particle pool hands out one billboard per live slot (src/particle.js, R15).
+    r.pt = null;
+    r.particleOn = 1;
+    r.nParticles = 0;
+    gpu.bufParticle = device.createBuffer({
+      size: (AF.PARTICLE ? AF.PARTICLE.MAX : 1) * L.INSTANCE_BYTES,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
+    });
     r.store = sim.s;
     setGhostTint(r, true);
     buildClouds(r);
@@ -4784,7 +5015,21 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     return count;
   }
 
-  // ---- uniforms ----------------------------------------------------------------
+  // ---- particles (R15) ----------------------------------------------------------
+  // Emission, motion and the instance write for the smoke / spark / ember pool. The pool runs on
+  // the game clock passed in as pdt, which is zero while the world is frozen, so R13 keeps
+  // comparing identical frames. Emission reads the machine list of the live simulation and writes
+  // nothing to it, so determinism and the rewind journal stay untouched.
+  function fillParticles(r, pdt) {
+    const p = r.pt;
+    if (!p || r.particleOn <= 0) { r.nParticles = 0; return 0; }
+    if (pdt > 0) AF.PARTICLE.emit(p, r.store, pdt);   // a still clock also emits nothing
+    AF.PARTICLE.update(p, pdt);
+    r.nParticles = AF.PARTICLE.write(p, p.inst, r.gpu.partBase[PART.PUFF]);
+    return r.nParticles;
+  }
+
+  // ---- acceptance probes --------------------------------------------------------
   // Where the first instance of a part ended up in the world (x, y, z) or null. The acceptance
   // probes use this instead of assuming where a scene placed a building: R08 measures the bloom
   // around the reactor core, and the core is only in the instance list if a reactor is standing.
@@ -4805,6 +5050,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     return -1;
   }
 
+  // ---- uniforms ----------------------------------------------------------------
   function uploadScene(r, cam, time) {
     const gpu = r.gpu, sc = gpu.scene;
     sc.set(cam.viewProj, 0);
@@ -4839,17 +5085,19 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   }
 
   // ---- one frame ---------------------------------------------------------------
-  function frame(r, cam, time, alpha) {
+  function frame(r, cam, time, alpha, pdt) {
     const gpu = r.gpu, device = gpu.device, q = device.queue, d = gpu.draws;
     refreshEntryDirs(r);
     fillParts(r, time);
     fillItems(r, time, alpha);
+    const nParticles = fillParticles(r, pdt || 0);
     fillGhost(r);
     uploadScene(r, cam, time);
 
     q.writeBuffer(gpu.bufPart, 0, r.store.partInst, 0, r.nParts * IFLOATS);
     q.writeBuffer(gpu.bufItem, 0, r.store.itemInst, 0, r.nItems * IFLOATS);
     q.writeBuffer(gpu.bufCloud, 0, r.store.cloudInst, 0, r.nClouds * IFLOATS);
+    if (nParticles > 0) q.writeBuffer(gpu.bufParticle, 0, r.pt.inst, 0, nParticles * IFLOATS);
 
     d.frame = 0;
     const enc = device.createCommandEncoder();
@@ -4907,6 +5155,11 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     d.inner.setPipeline(gpu.pipes.cloud);
     d.inner.setVertexBuffer(0, gpu.bufCloud);
     d.draw(6, r.nClouds);                            // the cloud quad is two triangles
+    // R15: the whole particle pool in one draw. Always issued, empty pool included, so the pass
+    // layout cannot change between frames - the same discipline the haze pass follows above.
+    d.inner.setPipeline(gpu.pipes.particles);
+    d.inner.setVertexBuffer(0, gpu.bufParticle);
+    d.draw(6, nParticles);
     if (r.nGhost > 0) {
       d.inner.setPipeline(gpu.pipes.ghost);
       d.inner.setVertexBuffer(0, gpu.bufGhost);
@@ -5230,6 +5483,58 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     hud.panel.className = 'pan mid off';
   }
 
+  // ---- the start menu (plan 13, M6) ---------------------------------------------
+  // A card at the bottom of the screen with one button per level and a seed field. It is built at
+  // boot like everything else here, so opening it never creates a node, and its texts are written
+  // once, which keeps it far below the Z05 ceiling.
+  // opts: { levels: LEVELS, onLevel(n), onSeed(text) }
+  function menu(doc, opts) {
+    const root = doc.getElementById('hud');
+    const el = add(doc, 'div', 'menu off', root);
+    add(doc, 'div', 'ttl', el).textContent = 'Aether Forge - pick a level';
+    const buttons = [];
+    for (let n = 1; n <= opts.levels.length; n++) {
+      const lv = opts.levels[n];
+      if (!lv) continue;
+      const b = add(doc, 'button', 'lvb', el);
+      b.type = 'button';
+      b.textContent = n + '  ' + lv.name;
+      b.title = lv.goal;
+      buttons.push(b);
+      b.addEventListener('click', (function (k) {
+        return function () { m.pick(k); };
+      })(n));
+    }
+    const row = add(doc, 'div', 'seedrow', el);
+    add(doc, 'span', 'lbl', row).textContent = 'world seed';
+    const input = add(doc, 'input', 'seed', row);
+    input.type = 'text';
+    input.value = 'level';
+    input.spellcheck = false;
+    add(doc, 'div', 'hint', el).textContent =
+      '1 2 3 pick a level   Enter close   H open or close   typing in the seed box sets it';
+    input.addEventListener('keydown', function (ev) {
+      if (ev.code === 'Enter' || ev.code === 'NumpadEnter') {
+        if (opts.onSeed) opts.onSeed(input.value);
+        m.close();
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (input.blur) input.blur();
+      } else if (ev.code === 'Escape') { m.close(); ev.preventDefault(); }
+      else ev.stopPropagation();          // typing a seed is not a game key
+    });
+    const m = {
+      el: el, input: input, buttons: buttons, isOpen: 0,
+      open: function () { m.isOpen = 1; el.className = 'menu'; return 1; },
+      close: function () { m.isOpen = 0; el.className = 'menu off'; return 0; },
+      toggle: function () { return m.isOpen ? m.close() : m.open(); },
+      // Handing over a seed rebuilds the same level with another world underneath it.
+      pick: function (n) { m.isOpen = m.close(); if (opts.onLevel) opts.onLevel(n | 0); return n | 0; },
+      seed: function () { return input.value; }
+    };
+    return m;
+  }
+
   // Test hooks: the counters, and the two things a test needs to reach without a mouse.
   function hooks(hud) {
     return {
@@ -5246,12 +5551,24 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       panelShown: function () { return hud.panelShown; },
       visible: function () { return hud.shown; },
       cellIds: function () { return order.join(','); },
+      // The build bar geometry, so an interface check measures the real boxes instead of assuming.
+      buttonClip: function (i) {
+        const n = hud.buttons[i | 0].querySelector('.n');
+        return n.scrollWidth - n.clientWidth;
+      },
+      box: function (sel) {
+        const e = hud.doc.querySelector(sel);
+        if (!e) return null;
+        const r = e.getBoundingClientRect();
+        return { x: r.left, y: r.top, w: r.width, h: r.height, bottom: r.bottom };
+      },
       addRewind: function (n) { hud.rewinds += n | 0; return hud.rewinds; }
     };
   }
 
   const HUD = {
     create: create, update: update, show: show, setPanel: setPanel, hidePanel: hidePanel,
+    menu: menu,
     hooks: hooks, writes: writes, resetWrites: resetWrites, setText: setText,
     recipeText: recipeText
   };
@@ -5625,7 +5942,29 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       if (!sim || !LV.current(sim)) return null;
       return LV.statsOf(sim, { rewinds: hud ? hud.rewinds : 0, draws: ren ? ren.drawsLast : 0 });
     },
-    loadLevel: function (n) { return doLoadLevel(n); },
+    loadLevel: function (n, seed) { return doLoadLevel(n, seed); },
+    // The start menu (plan 13, M6): the same buttons the mouse uses, plus the seed box.
+    menu: {
+      open: function () { return menu ? menu.open() : 0; },
+      close: function () { return menu ? menu.close() : 0; },
+      toggle: function () { return menu ? menu.toggle() : 0; },
+      pick: function (n) { return menu ? menu.pick(n | 0) : 0; },
+      isOpen: function () { return menu ? menu.isOpen : 0; },
+      // Typing a seed and pressing Enter: the level is rebuilt on top of another world.
+      setSeed: function (txt) {
+        if (!menu) return 0;
+        menu.input.value = String(txt === undefined ? '' : txt);
+        return doLoadLevel(api.level, txt);
+      }
+    },
+    // The particle pool (R15): how many slots are alive, the ceiling, and what was drawn last
+    // frame. rate is the emission rate, so a test can switch it to zero and watch the pool drain.
+    particles: function () {
+      if (!ren || !ren.pt) return null;
+      const p = ren.pt;
+      return { active: p.active, max: p.max, drawn: ren.nParticles, rate: p.rate,
+        spawned: p.spawned, dropped: p.dropped, free: p.freeTop, on: ren.particleOn };
+    },
     // The island shell in the geometry buffer: how wide it is, how much of it is in use and a
     // fingerprint of its contents, so a test can prove a level load replaced it (S06/S07).
     island: function () {
@@ -5714,7 +6053,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   };
   globalThis.__aether = api;
 
-  let sim = null, cam = null, gpu = null, ren = null, hud = null, audio = null;
+  let sim = null, cam = null, gpu = null, ren = null, hud = null, audio = null, menu = null;
   const HUD = AF.HUD;                  // src/hud.js: goal, dashboard, build bar, settlement
   const AU = AF.AUDIO;                  // src/audio.js: the node graph built at boot (plan 13)
   const ray = new Float32Array(6);
@@ -5755,9 +6094,21 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // ---- levels (M5) ---------------------------------------------------------------
   // Load one of the levels: the world, the camera, the clock and the interface all start over.
   // The warm-up runs the world a little so the first frame is not an empty island.
-  function doLoadLevel(n) {
+  // A seed typed into the start menu: digits are the seed itself, anything else is folded into one
+  // so a word works too. Empty or "level" keeps the seed the level was authored with.
+  function seedOf(text) {
+    if (!text) return 0;
+    const t = String(text).trim();
+    if (t === '' || t === 'level') return 0;
+    if (/^\d+$/.test(t)) return (Number(t) | 0) || 0;
+    let h = 2166136261;
+    for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 16777619);
+    return (h >>> 0) || 1;
+  }
+
+  function doLoadLevel(n, seed) {
     if (!sim) return 0;
-    const lv = LV.loadLevel(sim, n | 0);
+    const lv = LV.loadLevel(sim, n | 0, seedOf(seed));
     api.level = lv.id;
     // The status line names the world that is loaded, so a level change shows up top left too
     // (it used to keep whatever the address bar asked for at boot).
@@ -5776,7 +6127,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       cam.sDist = cam.dist;
     }
     rewindHeld = 0; rewinding = 0; rewindTicks = 0; rAcc = 0;
-    if (ren) AF.RENDER.refreshIsland(ren);   // the shell is terrain geometry, so it follows the level
+    if (ren) { AF.RENDER.refreshIsland(ren); AF.PARTICLE.reset(ren.pt); }
     AF.FIELD.upload(gpu.field, sim.s);
     return lv.id;
   }
@@ -5991,6 +6342,19 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       AU.wake(audio);
       shiftKey = ev.shiftKey;
       const code = ev.code;
+      // While the start menu is open it owns the keyboard, so a level cannot be built through it
+      // and a digit is a level number instead of a build slot. Typing in the seed box stops the
+      // event before it reaches here.
+      if (menu && menu.isOpen) {
+        if (document.activeElement === menu.input) return;
+        if (code === 'KeyH' || code === 'Escape' || code === 'Enter') menu.close();
+        else if (code === 'Digit1' || code === 'Digit2' || code === 'Digit3') {
+          menu.pick(Number(code.charAt(5)));
+        }
+        ev.preventDefault();
+        return;
+      }
+      if (code === 'KeyH' && menu) { menu.open(); ev.preventDefault(); return; }
       if (code === 'KeyR') {
         // With a blueprint held, R turns the block instead of the piece being placed (W11)
         if (BP.info().count > 0) BP.rotate(1); else rot = (rot + 1) & 3;
@@ -6132,6 +6496,9 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     if (!(dt > 0)) dt = 0.001;
     if (dt > 0.25) dt = 0.25;
     acc += dt;
+    // The particle clock: the same span the game clock advanced, so a frozen or rewinding world
+    // holds its smoke in place instead of animating on top of a still picture (R13, R15).
+    let pdt = 0;
     if (api.freeze) {
       acc = 0;                         // frozen frame: same sim state, same clock, pixel stable
     } else if (rewindHeld) {
@@ -6169,10 +6536,11 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
         acc -= DT;
       }
       gameT += dt;
+      pdt = dt;
     }
     AF.CAMERA.update(cam, dt);
     updateGhost();
-    AF.RENDER.frame(ren, cam, gameT, acc / DT);
+    AF.RENDER.frame(ren, cam, gameT, acc / DT, pdt);
 
     api.frames++;
     api.rewinding = rewinding;
@@ -6228,6 +6596,8 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       AF.GPU.init(gpu, assets);
       ren = AF.RENDER.attach(gpu, sim, assets);
       ren.ghostOn = 1;
+      // The particle pool (R15) is allocated once here, next to every other boot time buffer.
+      ren.pt = AF.PARTICLE.create();
       cam = AF.CAMERA.create();
       cam.tx = 12; cam.ty = 13; cam.tz = 3.4; cam.dist = 30; cam.yaw = 126; cam.pitch = 32;
       if (scene === 'pressure') { cam.tx = 16; cam.ty = 15; cam.tz = 3; cam.dist = 44; cam.pitch = 54; }
@@ -6247,6 +6617,15 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       hud = HUD.create(document, { palette: PALETTE, names: NAMES, shorts: SHORTS,
         onPick: function (i) { slot = i; } });
       HUD.show(hud, 1);
+      // The start menu (M6, plan 13) is built from the same node set, so its buttons are counted
+      // by the Z05 watcher like every other interface node.
+      menu = HUD.menu(document, {
+        levels: LV.LEVELS, onLevel: function (n) { doLoadLevel(n); },
+        onSeed: function (txt) { return doLoadLevel(api.level, txt); }
+      });
+      // A player who double clicks the file is met by the menu; a page opened with ?scene= is an
+      // acceptance or a measurement run and wants the world on screen instead of a card in front.
+      if (scene === 'level' && query.indexOf('menu=0') < 0) menu.open(); else menu.close();
       // Sound is built the same way as the interface: every node at boot, before the first frame,
       // so playing anything afterwards only moves a gain or a frequency (Z06).
       audio = AU.attach();

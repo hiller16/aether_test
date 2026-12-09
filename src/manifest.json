@@ -10,6 +10,7 @@
     "level.js",
     "blueprint.js",
     "mesh.js",
+    "particle.js",
     "camera.js",
     "raycast.js",
     "gpu.js",

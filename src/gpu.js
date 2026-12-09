@@ -363,6 +363,9 @@
       opaque: mk('pbr', 'vsParts', 'fsPbr', [HDR], depthState, true),
       rock: mk('pbr', 'vsRock', 'fsPbr', [HDR], depthState, true),
       cloud: mk('pbr', 'vsCloud', 'fsCloud', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
+      // R15: the particle pool reuses the billboard vertex shader of the cloud sea and brings its
+      // own fragment stage, so the pool costs one pipeline and one draw call and nothing else.
+      particles: mk('pbr', 'vsCloud', 'fsParticle', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
       ghost: mk('pbr', 'vsParts', 'fsGhost', [{ format: 'rgba16float', samples: SAMPLES, blend: blendAlpha }], depthReadOnly, true),
       sky: mk('sky', 'vsSky', 'fsSky', [HDR], undefined, true, false),
       bloomBright: mk('bloom', 'vsFs', 'fsBright', [HALF], undefined, false, false),

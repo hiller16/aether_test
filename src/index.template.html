@@ -59,6 +59,25 @@
     background: rgba(6, 12, 20, .74); color: #cfe3f2;
     font: 12px/1.4 Consolas, "Courier New", monospace;
   }
+  /* The start menu (plan 13, M6): one card over the island. Next to the build bar it is the only
+     part of the interface that takes the mouse, so the seed box can be typed in. */
+  #hud .menu {
+    position: absolute; left: 50%; top: 32%; transform: translate(-50%, -50%);
+    width: 352px; padding: 10px 14px 12px; border: 1px solid #2c4257; border-radius: 9px;
+    background: rgba(6, 12, 20, .93); pointer-events: auto; white-space: nowrap;
+    font: 12px/1.5 Consolas, "Courier New", monospace;
+  }
+  #hud .menu .lvb {
+    display: block; width: 100%; margin: 4px 0 0; padding: 5px 9px; text-align: left;
+    border: 1px solid #22364a; border-radius: 6px; background: rgba(8, 16, 26, .88);
+    color: #dbeefc; font: 12px/1.4 Consolas, "Courier New", monospace; cursor: pointer;
+  }
+  #hud .menu .lvb:hover { border-color: #6fc7f2; background: rgba(20, 48, 68, .92); }
+  #hud .menu .seedrow { display: flex; align-items: center; gap: 8px; margin-top: 9px; }
+  #hud .menu .seed {
+    flex: 1 1 auto; min-width: 0; padding: 3px 7px; border: 1px solid #22364a; border-radius: 5px;
+    background: rgba(4, 9, 15, .9); color: #eaf6ff; font: 12px/1.4 Consolas, monospace;
+  }
   #boot {
     position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
     padding: 14px 22px; border: 1px solid #2c4257; border-radius: 8px;

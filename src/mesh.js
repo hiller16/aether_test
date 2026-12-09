@@ -275,11 +275,12 @@
     DECK: 0, RAIL: 1, ROLLER: 2, PILLAR: 3, MINE_BASE: 4, DRILL: 5, FURN_BODY: 6,
     CHIMNEY: 7, MOUTH: 8, COIL: 9, PIPE: 10, PIPE_FLUID: 11, PUMP_BODY: 12, PISTON: 13,
     RING: 14, CORE: 15, PANE: 16, SPLIT_TOP: 17, MERG_TOP: 18, CHUTE: 19, LIFT_SHAFT: 20,
-    LIFT_CAR: 21, ROCK: 22, ITEM: 23, CLOUD: 24, COUNT: 25
+    LIFT_CAR: 21, ROCK: 22, ITEM: 23, CLOUD: 24, PUFF: 25, COUNT: 26
   };
   const PART_NAMES = ['deck', 'rail', 'roller', 'pillar', 'mine_base', 'drill', 'furn_body',
     'chimney', 'mouth', 'coil', 'pipe', 'pipe_fluid', 'pump_body', 'piston', 'ring', 'core',
-    'pane', 'split_top', 'merg_top', 'chute', 'lift_shaft', 'lift_car', 'rock', 'item', 'cloud'];
+    'pane', 'split_top', 'merg_top', 'chute', 'lift_shaft', 'lift_car', 'rock', 'item', 'cloud',
+    'puff'];
 
   // a roller: cylinder about +Y, so it can spin around the belt's sideways axis
   function roller(b, cx, cy, cz, len, r, n, m) {
@@ -356,6 +357,9 @@
     add(PART.ROCK, (x) => box(x, 0, 0, 0, 1, 1, 1, 0, 0));
     add(PART.ITEM, (x) => sphere(x, 0, 0, 0, 0.16, 0, 0));
     add(PART.CLOUD, (x) => quad(x, [-0.5, -0.5, 0], [0.5, -0.5, 0], [0.5, 0.5, 0], [-0.5, 0.5, 0], 0, 1));
+    // The particle billboard (R15): same authored quad as a cloud puff, own pipeline in gpu.js so
+    // the pool can be coloured and faded separately from the cloud sea.
+    add(PART.PUFF, (x) => quad(x, [-0.5, -0.5, 0], [0.5, -0.5, 0], [0.5, 0.5, 0], [-0.5, 0.5, 0], 0, 1));
     return specs;
   }
 

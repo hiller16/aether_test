@@ -72,7 +72,29 @@
       if (!sim || !LV.current(sim)) return null;
       return LV.statsOf(sim, { rewinds: hud ? hud.rewinds : 0, draws: ren ? ren.drawsLast : 0 });
     },
-    loadLevel: function (n) { return doLoadLevel(n); },
+    loadLevel: function (n, seed) { return doLoadLevel(n, seed); },
+    // The start menu (plan 13, M6): the same buttons the mouse uses, plus the seed box.
+    menu: {
+      open: function () { return menu ? menu.open() : 0; },
+      close: function () { return menu ? menu.close() : 0; },
+      toggle: function () { return menu ? menu.toggle() : 0; },
+      pick: function (n) { return menu ? menu.pick(n | 0) : 0; },
+      isOpen: function () { return menu ? menu.isOpen : 0; },
+      // Typing a seed and pressing Enter: the level is rebuilt on top of another world.
+      setSeed: function (txt) {
+        if (!menu) return 0;
+        menu.input.value = String(txt === undefined ? '' : txt);
+        return doLoadLevel(api.level, txt);
+      }
+    },
+    // The particle pool (R15): how many slots are alive, the ceiling, and what was drawn last
+    // frame. rate is the emission rate, so a test can switch it to zero and watch the pool drain.
+    particles: function () {
+      if (!ren || !ren.pt) return null;
+      const p = ren.pt;
+      return { active: p.active, max: p.max, drawn: ren.nParticles, rate: p.rate,
+        spawned: p.spawned, dropped: p.dropped, free: p.freeTop, on: ren.particleOn };
+    },
     // The island shell in the geometry buffer: how wide it is, how much of it is in use and a
     // fingerprint of its contents, so a test can prove a level load replaced it (S06/S07).
     island: function () {
@@ -161,7 +183,7 @@
   };
   globalThis.__aether = api;
 
-  let sim = null, cam = null, gpu = null, ren = null, hud = null, audio = null;
+  let sim = null, cam = null, gpu = null, ren = null, hud = null, audio = null, menu = null;
   const HUD = AF.HUD;                  // src/hud.js: goal, dashboard, build bar, settlement
   const AU = AF.AUDIO;                  // src/audio.js: the node graph built at boot (plan 13)
   const ray = new Float32Array(6);
@@ -202,9 +224,21 @@
   // ---- levels (M5) ---------------------------------------------------------------
   // Load one of the levels: the world, the camera, the clock and the interface all start over.
   // The warm-up runs the world a little so the first frame is not an empty island.
-  function doLoadLevel(n) {
+  // A seed typed into the start menu: digits are the seed itself, anything else is folded into one
+  // so a word works too. Empty or "level" keeps the seed the level was authored with.
+  function seedOf(text) {
+    if (!text) return 0;
+    const t = String(text).trim();
+    if (t === '' || t === 'level') return 0;
+    if (/^\d+$/.test(t)) return (Number(t) | 0) || 0;
+    let h = 2166136261;
+    for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 16777619);
+    return (h >>> 0) || 1;
+  }
+
+  function doLoadLevel(n, seed) {
     if (!sim) return 0;
-    const lv = LV.loadLevel(sim, n | 0);
+    const lv = LV.loadLevel(sim, n | 0, seedOf(seed));
     api.level = lv.id;
     // The status line names the world that is loaded, so a level change shows up top left too
     // (it used to keep whatever the address bar asked for at boot).
@@ -223,7 +257,7 @@
       cam.sDist = cam.dist;
     }
     rewindHeld = 0; rewinding = 0; rewindTicks = 0; rAcc = 0;
-    if (ren) AF.RENDER.refreshIsland(ren);   // the shell is terrain geometry, so it follows the level
+    if (ren) { AF.RENDER.refreshIsland(ren); AF.PARTICLE.reset(ren.pt); }
     AF.FIELD.upload(gpu.field, sim.s);
     return lv.id;
   }
@@ -438,6 +472,19 @@
       AU.wake(audio);
       shiftKey = ev.shiftKey;
       const code = ev.code;
+      // While the start menu is open it owns the keyboard, so a level cannot be built through it
+      // and a digit is a level number instead of a build slot. Typing in the seed box stops the
+      // event before it reaches here.
+      if (menu && menu.isOpen) {
+        if (document.activeElement === menu.input) return;
+        if (code === 'KeyH' || code === 'Escape' || code === 'Enter') menu.close();
+        else if (code === 'Digit1' || code === 'Digit2' || code === 'Digit3') {
+          menu.pick(Number(code.charAt(5)));
+        }
+        ev.preventDefault();
+        return;
+      }
+      if (code === 'KeyH' && menu) { menu.open(); ev.preventDefault(); return; }
       if (code === 'KeyR') {
         // With a blueprint held, R turns the block instead of the piece being placed (W11)
         if (BP.info().count > 0) BP.rotate(1); else rot = (rot + 1) & 3;
@@ -579,6 +626,9 @@
     if (!(dt > 0)) dt = 0.001;
     if (dt > 0.25) dt = 0.25;
     acc += dt;
+    // The particle clock: the same span the game clock advanced, so a frozen or rewinding world
+    // holds its smoke in place instead of animating on top of a still picture (R13, R15).
+    let pdt = 0;
     if (api.freeze) {
       acc = 0;                         // frozen frame: same sim state, same clock, pixel stable
     } else if (rewindHeld) {
@@ -616,10 +666,11 @@
         acc -= DT;
       }
       gameT += dt;
+      pdt = dt;
     }
     AF.CAMERA.update(cam, dt);
     updateGhost();
-    AF.RENDER.frame(ren, cam, gameT, acc / DT);
+    AF.RENDER.frame(ren, cam, gameT, acc / DT, pdt);
 
     api.frames++;
     api.rewinding = rewinding;
@@ -675,6 +726,8 @@
       AF.GPU.init(gpu, assets);
       ren = AF.RENDER.attach(gpu, sim, assets);
       ren.ghostOn = 1;
+      // The particle pool (R15) is allocated once here, next to every other boot time buffer.
+      ren.pt = AF.PARTICLE.create();
       cam = AF.CAMERA.create();
       cam.tx = 12; cam.ty = 13; cam.tz = 3.4; cam.dist = 30; cam.yaw = 126; cam.pitch = 32;
       if (scene === 'pressure') { cam.tx = 16; cam.ty = 15; cam.tz = 3; cam.dist = 44; cam.pitch = 54; }
@@ -694,6 +747,15 @@
       hud = HUD.create(document, { palette: PALETTE, names: NAMES, shorts: SHORTS,
         onPick: function (i) { slot = i; } });
       HUD.show(hud, 1);
+      // The start menu (M6, plan 13) is built from the same node set, so its buttons are counted
+      // by the Z05 watcher like every other interface node.
+      menu = HUD.menu(document, {
+        levels: LV.LEVELS, onLevel: function (n) { doLoadLevel(n); },
+        onSeed: function (txt) { return doLoadLevel(api.level, txt); }
+      });
+      // A player who double clicks the file is met by the menu; a page opened with ?scene= is an
+      // acceptance or a measurement run and wants the world on screen instead of a card in front.
+      if (scene === 'level' && query.indexOf('menu=0') < 0) menu.open(); else menu.close();
       // Sound is built the same way as the interface: every node at boot, before the first frame,
       // so playing anything afterwards only moves a gain or a frequency (Z06).
       audio = AU.attach();

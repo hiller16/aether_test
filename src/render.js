@@ -132,6 +132,14 @@
     gpu.bufGhost = device.createBuffer({
       size: r.parts.perKind * L.INSTANCE_BYTES, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
     });
+    // The particle pool hands out one billboard per live slot (src/particle.js, R15).
+    r.pt = null;
+    r.particleOn = 1;
+    r.nParticles = 0;
+    gpu.bufParticle = device.createBuffer({
+      size: (AF.PARTICLE ? AF.PARTICLE.MAX : 1) * L.INSTANCE_BYTES,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
+    });
     r.store = sim.s;
     setGhostTint(r, true);
     buildClouds(r);
@@ -320,7 +328,21 @@
     return count;
   }
 
-  // ---- uniforms ----------------------------------------------------------------
+  // ---- particles (R15) ----------------------------------------------------------
+  // Emission, motion and the instance write for the smoke / spark / ember pool. The pool runs on
+  // the game clock passed in as pdt, which is zero while the world is frozen, so R13 keeps
+  // comparing identical frames. Emission reads the machine list of the live simulation and writes
+  // nothing to it, so determinism and the rewind journal stay untouched.
+  function fillParticles(r, pdt) {
+    const p = r.pt;
+    if (!p || r.particleOn <= 0) { r.nParticles = 0; return 0; }
+    if (pdt > 0) AF.PARTICLE.emit(p, r.store, pdt);   // a still clock also emits nothing
+    AF.PARTICLE.update(p, pdt);
+    r.nParticles = AF.PARTICLE.write(p, p.inst, r.gpu.partBase[PART.PUFF]);
+    return r.nParticles;
+  }
+
+  // ---- acceptance probes --------------------------------------------------------
   // Where the first instance of a part ended up in the world (x, y, z) or null. The acceptance
   // probes use this instead of assuming where a scene placed a building: R08 measures the bloom
   // around the reactor core, and the core is only in the instance list if a reactor is standing.
@@ -341,6 +363,7 @@
     return -1;
   }
 
+  // ---- uniforms ----------------------------------------------------------------
   function uploadScene(r, cam, time) {
     const gpu = r.gpu, sc = gpu.scene;
     sc.set(cam.viewProj, 0);
@@ -375,17 +398,19 @@
   }
 
   // ---- one frame ---------------------------------------------------------------
-  function frame(r, cam, time, alpha) {
+  function frame(r, cam, time, alpha, pdt) {
     const gpu = r.gpu, device = gpu.device, q = device.queue, d = gpu.draws;
     refreshEntryDirs(r);
     fillParts(r, time);
     fillItems(r, time, alpha);
+    const nParticles = fillParticles(r, pdt || 0);
     fillGhost(r);
     uploadScene(r, cam, time);
 
     q.writeBuffer(gpu.bufPart, 0, r.store.partInst, 0, r.nParts * IFLOATS);
     q.writeBuffer(gpu.bufItem, 0, r.store.itemInst, 0, r.nItems * IFLOATS);
     q.writeBuffer(gpu.bufCloud, 0, r.store.cloudInst, 0, r.nClouds * IFLOATS);
+    if (nParticles > 0) q.writeBuffer(gpu.bufParticle, 0, r.pt.inst, 0, nParticles * IFLOATS);
 
     d.frame = 0;
     const enc = device.createCommandEncoder();
@@ -443,6 +468,11 @@
     d.inner.setPipeline(gpu.pipes.cloud);
     d.inner.setVertexBuffer(0, gpu.bufCloud);
     d.draw(6, r.nClouds);                            // the cloud quad is two triangles
+    // R15: the whole particle pool in one draw. Always issued, empty pool included, so the pass
+    // layout cannot change between frames - the same discipline the haze pass follows above.
+    d.inner.setPipeline(gpu.pipes.particles);
+    d.inner.setVertexBuffer(0, gpu.bufParticle);
+    d.draw(6, nParticles);
     if (r.nGhost > 0) {
       d.inner.setPipeline(gpu.pipes.ghost);
       d.inner.setVertexBuffer(0, gpu.bufGhost);

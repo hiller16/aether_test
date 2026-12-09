@@ -179,6 +179,38 @@ fn fsCloud(@location(0) world : vec3f, @location(1) normal : vec3f,
   return vec4f(col, a * edge * (0.30 + 0.70 * puff));
 }
 
+// Particles (plan 11, R15): one billboard per live slot. vsCloud already turns the quad into a
+// camera facing puff and hands the kind over in matEm.x and the fade in matEm.y, so the pool only
+// needs its own colouring: smoke stays dark and grey, sparks and embers go past 1.0 so the bloom
+// threshold picks them up.
+@fragment
+fn fsParticle(@location(0) world : vec3f, @location(1) normal : vec3f,
+              @location(2) matEm : vec2f, @location(3) fogDepth : f32) -> @location(0) vec4f {
+  let p = normal.xy;
+  let r2 = dot(p, p) * 4.0;
+  let mask = clamp(1.0 - r2, 0.0, 1.0);
+  if (mask <= 0.0) { discard; }
+  let kind = u32(matEm.x);                      // 1 smoke, 2 spark, 3 dust, 4 ember
+  let fade = clamp(matEm.y, 0.0, 1.0);
+  var col = vec3f(0.42, 0.44, 0.48);
+  var alpha = 0.30 * fade;
+  if (kind == 2u) {                             // forge spark: white hot core, orange rim
+    col = mix(vec3f(4.2, 1.5, 0.35), vec3f(6.0, 4.4, 2.0), 1.0 - r2);
+    alpha = 0.95 * fade;
+  } else if (kind == 3u) {                      // mine dust
+    col = vec3f(0.62, 0.52, 0.40) * (0.8 + 0.4 * (1.0 - r2));
+    alpha = 0.22 * fade;
+  } else if (kind == 4u) {                      // reactor ember
+    col = mix(vec3f(0.35, 1.6, 2.4), vec3f(1.6, 3.2, 4.0), 1.0 - r2);
+    alpha = 0.70 * fade;
+  } else {                                      // furnace smoke, lit from above
+    col = mix(vec3f(0.20, 0.21, 0.24), vec3f(0.66, 0.68, 0.72), scene.sunDirPow.w * 0.35);
+  }
+  // smoke and dust wash out far away, the glowing kinds do not (WGSL has no ?: operator)
+  let edge = select(1.0, 1.0 - clamp(fogDepth / 160.0, 0.0, 1.0), kind == 1u || kind == 3u);
+  return vec4f(col * mask, alpha * mask * edge);
+}
+
 // Ghost preview: unlit, alpha blended, gently pulsing so it reads as a hologram.
 @fragment
 fn fsGhost(@location(0) world : vec3f, @location(1) normal : vec3f,

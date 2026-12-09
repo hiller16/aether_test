@@ -94,10 +94,14 @@
   // Replace the world with a level. Called at boot and by __aether.loadLevel(n); the sim is
   // expected to be either brand new or about to be rewarmed, so everything that is not terrain
   // goes back to zero, including the keyframe ring and the command journal.
-  function loadLevel(sim, n) {
+  // The optional third argument replaces the authored seed for the terrain noise and the item rng
+  // (the start menu offers it). The plateau, the resource cells and the portal stay where the
+  // level was drawn, so a new seed gives another island under the same tutorial.
+  function loadLevel(sim, n, seed) {
     const lv = LEVELS[n] || LEVELS[1], s = sim.s;
+    const sd = seed > 0 ? (seed | 0) : lv.seed;
     s.cellKind.fill(0);
-    G.genWorld(s, lv.seed);
+    G.genWorld(s, sd);
     for (let i = 0; i < lv.shape.length; i++) {
       const q = lv.shape[i];
       G.flatten(s, q[0], q[1], q[2], q[3], q[4]);
@@ -106,7 +110,7 @@
     stamp(s, lv);
     s.stats.fill(0);
     s.cellTemp.fill(D.AMB);
-    sim.tick = 0; sim.rng = lv.seed | 0; sim.seed = lv.seed;
+    sim.tick = 0; sim.rng = sd | 0; sim.seed = sd;
     sim.cmdWrite = 0; sim.cmdFirst = 0; sim.cmdTail = 0; sim.forked = 0;
     sim.kfHead = -1; sim.kfCount = 0;
     sim.reactorCell = -1; sim.portalCell = -1; sim.rebuilds = 0; sim.ticksDone = 0;

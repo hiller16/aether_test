@@ -422,6 +422,39 @@ async function run(add, opts) {
       'luma std ' + cStd.toFixed(1) + '/255 over ' + cn + ' px, mean change per 1 s '
         + (cDiff / cn).toFixed(4));
 
+    // ---- R15 the particle pool fills while machines work and empties when stopped ---------
+    // The pool is the only thing measured here: emission is switched off through the same rate the
+    // player-facing hook exposes, and the wait is longer than the longest particle life (2.6 s at
+    // most, mesh-independent), so an empty pool afterwards means the slots really came back.
+    const p0 = JSON.parse(await js('JSON.stringify(__aether.particles() || {})'));
+    await js('__aether.debug.ren.ghostCell = -1;1');    // the preview is not part of this count
+    await cdp.sleep(2500);
+    const p1 = JSON.parse(await js('JSON.stringify(__aether.particles() || {})'));
+    const drawsOn = Number(await js('String(__aether.debug.ren.drawsLast)'));
+    // Overflow it: the same single call has to carry a full pool, and once the emission stops the
+    // slots have to come back (the wait is longer than the longest life, 2.6 s).
+    await js('__aether.debug.ren.pt.rate = 6000;1');
+    await cdp.sleep(2200);
+    const pFull = JSON.parse(await js('JSON.stringify(__aether.particles() || {})'));
+    const drawsFull = Number(await js('String(__aether.debug.ren.drawsLast)'));
+    await js('__aether.debug.ren.pt.rate = 0;1');
+    await cdp.sleep(4000);
+    const p2 = JSON.parse(await js('JSON.stringify(__aether.particles() || {})'));
+    const drawsEmpty = Number(await js('String(__aether.debug.ren.drawsLast)'));
+    await js('__aether.debug.ren.pt.rate = 45;1');
+    add('R15 the pool breathes while the machines run: 0 < active <= 1024',
+      p0.on === 1 && p1.active > 0 && p1.active <= p1.max && p1.drawn === p1.active &&
+      p1.spawned > 0,
+      p1.active + ' live of ' + p1.max + ' slots after 2.5 s (' + p1.spawned + ' spawned, ' +
+      p1.drawn + ' drawn, ' + p1.rate + '/s, ' + p1.dropped + ' refused when full)');
+    add('R15 the whole pool is one draw call and it empties when the emission stops',
+      pFull.active >= pFull.max - 8 && pFull.dropped > 0 &&
+      p2.active === 0 && p2.drawn === 0 && p2.free === p2.max &&
+      drawsOn === drawsFull && drawsFull === drawsEmpty,
+      drawsOn + ' draws per frame with ' + p1.active + ' live, ' + drawsFull + ' with the pool full ('
+      + pFull.active + ' live, ' + pFull.dropped + ' refused), ' + drawsEmpty + ' with ' + p2.active +
+      ' live 4 s after the rate went to 0 and every slot back (' + p2.free + '/' + p2.max + ')');
+
     // ---- R16 metal and rock respond differently to the same light -----------------------
     await js(POSE + ';__aether.freeze=1;1');
     await cdp.sleep(500);

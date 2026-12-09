@@ -272,6 +272,58 @@
     hud.panel.className = 'pan mid off';
   }
 
+  // ---- the start menu (plan 13, M6) ---------------------------------------------
+  // A card at the bottom of the screen with one button per level and a seed field. It is built at
+  // boot like everything else here, so opening it never creates a node, and its texts are written
+  // once, which keeps it far below the Z05 ceiling.
+  // opts: { levels: LEVELS, onLevel(n), onSeed(text) }
+  function menu(doc, opts) {
+    const root = doc.getElementById('hud');
+    const el = add(doc, 'div', 'menu off', root);
+    add(doc, 'div', 'ttl', el).textContent = 'Aether Forge - pick a level';
+    const buttons = [];
+    for (let n = 1; n <= opts.levels.length; n++) {
+      const lv = opts.levels[n];
+      if (!lv) continue;
+      const b = add(doc, 'button', 'lvb', el);
+      b.type = 'button';
+      b.textContent = n + '  ' + lv.name;
+      b.title = lv.goal;
+      buttons.push(b);
+      b.addEventListener('click', (function (k) {
+        return function () { m.pick(k); };
+      })(n));
+    }
+    const row = add(doc, 'div', 'seedrow', el);
+    add(doc, 'span', 'lbl', row).textContent = 'world seed';
+    const input = add(doc, 'input', 'seed', row);
+    input.type = 'text';
+    input.value = 'level';
+    input.spellcheck = false;
+    add(doc, 'div', 'hint', el).textContent =
+      '1 2 3 pick a level   Enter close   H open or close   typing in the seed box sets it';
+    input.addEventListener('keydown', function (ev) {
+      if (ev.code === 'Enter' || ev.code === 'NumpadEnter') {
+        if (opts.onSeed) opts.onSeed(input.value);
+        m.close();
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (input.blur) input.blur();
+      } else if (ev.code === 'Escape') { m.close(); ev.preventDefault(); }
+      else ev.stopPropagation();          // typing a seed is not a game key
+    });
+    const m = {
+      el: el, input: input, buttons: buttons, isOpen: 0,
+      open: function () { m.isOpen = 1; el.className = 'menu'; return 1; },
+      close: function () { m.isOpen = 0; el.className = 'menu off'; return 0; },
+      toggle: function () { return m.isOpen ? m.close() : m.open(); },
+      // Handing over a seed rebuilds the same level with another world underneath it.
+      pick: function (n) { m.isOpen = m.close(); if (opts.onLevel) opts.onLevel(n | 0); return n | 0; },
+      seed: function () { return input.value; }
+    };
+    return m;
+  }
+
   // Test hooks: the counters, and the two things a test needs to reach without a mouse.
   function hooks(hud) {
     return {
@@ -288,12 +340,24 @@
       panelShown: function () { return hud.panelShown; },
       visible: function () { return hud.shown; },
       cellIds: function () { return order.join(','); },
+      // The build bar geometry, so an interface check measures the real boxes instead of assuming.
+      buttonClip: function (i) {
+        const n = hud.buttons[i | 0].querySelector('.n');
+        return n.scrollWidth - n.clientWidth;
+      },
+      box: function (sel) {
+        const e = hud.doc.querySelector(sel);
+        if (!e) return null;
+        const r = e.getBoundingClientRect();
+        return { x: r.left, y: r.top, w: r.width, h: r.height, bottom: r.bottom };
+      },
       addRewind: function (n) { hud.rewinds += n | 0; return hud.rewinds; }
     };
   }
 
   const HUD = {
     create: create, update: update, show: show, setPanel: setPanel, hidePanel: hidePanel,
+    menu: menu,
     hooks: hooks, writes: writes, resetWrites: resetWrites, setText: setText,
     recipeText: recipeText
   };
