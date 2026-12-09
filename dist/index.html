@@ -5216,7 +5216,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     // The opening stamp goes into the first pass that frame has (the shadow pass, or the depth
     // prepass when shadows are off) and the closing one into the composite pass, so the measured
     // span runs from the first thing the GPU does to the last.
-    let tsSlot = -1;
+    let tsSlot = -1, tsBegan = 0;
     if (ts && ts.on > 0) {
       tsSlot = ts.pick(ts.frameNow);
       r.tsSlot = tsSlot;
