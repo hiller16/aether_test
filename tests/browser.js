@@ -96,7 +96,7 @@ async function run(add, opts) {
   const out = (opts && opts.out) || path.join(ROOT, '_test');
   fs.mkdirSync(out, { recursive: true });
   const b = await cdp.launch({
-    width: VIEW.w, height: VIEW.h, budgetLabel: 'R group', budgetMs: 420000
+    width: VIEW.w, height: VIEW.h, budgetLabel: 'R group', budgetMs: 540000
   });
   const shot = async (name) => {
     const file = path.join(out, name + '.png');
@@ -424,21 +424,21 @@ async function run(add, opts) {
 
     // ---- R15 the particle pool fills while machines work and empties when stopped ---------
     // The pool is the only thing measured here: emission is switched off through the same rate the
-    // player-facing hook exposes, and the wait is longer than the longest particle life (2.6 s at
-    // most, mesh-independent), so an empty pool afterwards means the slots really came back.
+    // player-facing hook exposes, and the wait is the 60 s the acceptance row names (a particle
+    // lives at most 2.6 s, so an empty pool afterwards means the slots really came back).
     const p0 = JSON.parse(await js('JSON.stringify(__aether.particles() || {})'));
     await js('__aether.debug.ren.ghostCell = -1;1');    // the preview is not part of this count
     await cdp.sleep(2500);
     const p1 = JSON.parse(await js('JSON.stringify(__aether.particles() || {})'));
     const drawsOn = Number(await js('String(__aether.debug.ren.drawsLast)'));
     // Overflow it: the same single call has to carry a full pool, and once the emission stops the
-    // slots have to come back (the wait is longer than the longest life, 2.6 s).
+    // slots have to come back (the acceptance row waits 60 s, twice the longest particle life).
     await js('__aether.debug.ren.pt.rate = 6000;1');
     await cdp.sleep(2200);
     const pFull = JSON.parse(await js('JSON.stringify(__aether.particles() || {})'));
     const drawsFull = Number(await js('String(__aether.debug.ren.drawsLast)'));
     await js('__aether.debug.ren.pt.rate = 0;1');
-    await cdp.sleep(4000);
+    await cdp.sleep(60000);
     const p2 = JSON.parse(await js('JSON.stringify(__aether.particles() || {})'));
     const drawsEmpty = Number(await js('String(__aether.debug.ren.drawsLast)'));
     await js('__aether.debug.ren.pt.rate = 45;1');
@@ -453,7 +453,7 @@ async function run(add, opts) {
       drawsOn === drawsFull && drawsFull === drawsEmpty,
       drawsOn + ' draws per frame with ' + p1.active + ' live, ' + drawsFull + ' with the pool full ('
       + pFull.active + ' live, ' + pFull.dropped + ' refused), ' + drawsEmpty + ' with ' + p2.active +
-      ' live 4 s after the rate went to 0 and every slot back (' + p2.free + '/' + p2.max + ')');
+      ' live 60 s after the rate went to 0 and every slot back (' + p2.free + '/' + p2.max + ')');
 
     // ---- R16 metal and rock respond differently to the same light -----------------------
     await js(POSE + ';__aether.freeze=1;1');

@@ -330,6 +330,41 @@ async function run(add, opts) {
       s6.goal.slice(0, 34) + '...", miner on the vein at ' + s6.at + ' took ' + s6.put +
       ', buildings ' + s6.before + ' -> ' + s6.after + ' at tick ' + s6.tick);
 
+    // ---- the start menu (plan 13, M6): pick a level, hand over a seed -----------------
+    // The clean page above is also what a double click shows, so the menu has to be measured here:
+    // it is open at boot, its three buttons load that level, and the seed box rebuilds the world.
+    const m0 = JSON.parse(await js('JSON.stringify((function () {'
+      + ' var m = document.querySelector("#hud .menu");'
+      + ' var r = m ? m.getBoundingClientRect() : null;'
+      + ' return { open: __aether.menu.isOpen(), cls: m ? m.className : "",'
+      + ' h: r ? Math.round(r.height) : 0,'
+      + ' levels: document.querySelectorAll("#hud .menu .lvb").length,'
+      + ' seed: !!document.querySelector("#hud .menu .seed") }; })());'));
+    const hash0 = Number(await js('String(__aether.island().hash)'));
+    await js('document.querySelectorAll("#hud .menu .lvb")[2].click();1');
+    await cdp.sleep(800);
+    const m1 = JSON.parse(await js('JSON.stringify({ level: __aether.level,'
+      + ' open: __aether.menu.isOpen(), title: __aether.hud.text("goal.title") })'));
+    await js('__aether.menu.setSeed("m6 probe");1');
+    await cdp.sleep(800);
+    const m2 = JSON.parse(await js('JSON.stringify({ level: __aether.level,'
+      + ' hash: __aether.island().hash, seed: __aether.menu.seed() })'));
+    await js('window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyH" }));1');
+    await cdp.sleep(400);
+    const mOpen = Number(await js('String(__aether.menu.isOpen())'));
+    await js('__aether.menu.close();1');
+    add('the start menu is open at boot and its buttons load another level',
+      m0.open === 1 && m0.cls === 'menu' && m0.h > 40 && m0.levels === 3 && m0.seed &&
+      m1.level === 3 && m1.open === 0 &&
+      m1.title === 'Level 3 - ' + LV.LEVELS[3].name,
+      'at boot: open ' + m0.open + ' class "' + m0.cls + '" ' + m0.h + ' px tall, ' + m0.levels +
+      ' level buttons, seed box ' + m0.seed + '; clicking button 3 -> level ' + m1.level +
+      ' "' + m1.title + '", menu ' + (m1.open ? 'still open' : 'closed'));
+    add('the seed box rebuilds the level on another world and H brings the menu back',
+      m2.level === 3 && m2.hash !== hash0 && m2.seed === 'm6 probe' && mOpen === 1,
+      'seed "m6 probe" on level ' + m2.level + ': island hash ' + hash0 + ' -> ' + m2.hash +
+      ', box reads "' + m2.seed + '", H re-opened the menu (' + mOpen + ')');
+
     const errs = b.pageErrors.concat(b.consoleErrors || []);
     add('interface group finished with no page errors', errs.length === 0,
       errs.length + ' errors');

@@ -75,8 +75,8 @@
 |---|---|---|---|---|
 | R01 | 開機與解析度 | `node tests/verify.js --full` | 無 console 錯誤、取得 device、繪圖緩衝固定 1920×1200 | devicePixelRatio 改變不影響緩衝尺寸 |
 | R02 | 零網路請求 | `node tests/verify.js --full` | 以 file:// 開啟，CDP 的 requestWillBeSent 只有文件本身 | 請求數 = 1 |
-| R03 | draw call 上限 | `node tests/verify.js --full` | 包膜計數器統計每幀所有 pass 的 draw 家族呼叫（min/max，135 幀），並比對計畫 §8 的 pass 配置：shadow 3 + depthPre 3 + sky 1 + scene 4 + bloom 5 + distort 1 + composite 1 | 每幀 ≤ 30（實測 min = max = 18）、pass 配置逐項相符 |
-| R04 | 壓力場景實例量 | `node tests/verify.js --full` | `?scene=pressure`：蛇形 27 排、27 台採礦機、單熔爐瓶頸、3 組流體網路；回報 items／parts／nets／每幀 draw | items ≥ 2000、parts 1500..8192、nets ≥ 2、每幀 ≤ 30（實測 2445／4488／3／18） |
+| R03 | draw call 上限 | `node tests/verify.js --full` | 包膜計數器統計每幀所有 pass 的 draw 家族呼叫（min/max，135 幀），並比對計畫 §8 的 pass 配置：shadow 3 + depthPre 3 + sky 1 + scene 4 + bloom 5 + distort 1 + composite 1 | 每幀 ≤ 30（實測 min = max = 18）、pass 配置逐項相符（M6 起 scene pass 多一次粒子 draw、scene 4 → 5，實測 min = max = **19**，配置仍逐項相符） |
+| R04 | 壓力場景實例量 | `node tests/verify.js --full` | `?scene=pressure`：蛇形 27 排、27 台採礦機、單熔爐瓶頸、3 組流體網路；回報 items／parts／nets／每幀 draw | items ≥ 2000、parts 1500..8192、nets ≥ 2、每幀 ≤ 30（實測 2445／4488／3／18；M6 為 P07 補了機器農場與管線後 **2477／5569／2／19**，兩組流體網路是 aether 與 water，機架在改高度後把原先第三條泉水支網併進了 water，仍達 nets ≥ 2） |
 | R05 | 全程序化內容 | `node tests/verify.js --full` | 開機生成的紋理清單與尺寸：rockNoise 256、cloudNoise 256、detailNoise 128、rockNormal 128，外加 perm 表 | 四張都在 `gpu.tex` 且尺寸正確（交付檔不含外部資源由 S01／S02 檢查） |
 | R06 | 太陽為主要光源 | `node tests/verify.js --full` | 凍結後 sunI 3.4 → 0.68，比較全圖平均亮度 | 下降 ≥ 25%（實測 33.5%） |
 | R07 | 陰影貼圖正確 | `node tests/verify.js --full` | 同框開／關 shadow pass，取變暗的像素集合比較平均亮度；再取兩張關陰影的差當雜訊基線 | 變暗 ≥ 20%、殘留 < 3%（實測 21.0%／0.00%，95,453 px） |
@@ -87,7 +87,7 @@
 | R12 | raycast 吸附到高度 | `node tests/verify.js --full` | 投影已知世界座標再反查 pick：空甲板 z=3、高台 z=4、高架帶 z=4、反應爐本體、開闊天空 | 四個目標 (x,y,z) 全中且天空為 miss |
 | R13 | 無深度瑕疵 | `node tests/verify.js --full` | 凍結模擬與相機後相隔 0.4 s 的兩幀差分 | 跳變像素 < 0.5%（實測 0.000%） |
 | R14 | 雲海不是平片 | `node tests/verify.js --full` | 相機降到雲層高度平視，取畫面 32%–62% 條帶，量亮度標準差與相隔 1 s 的變化 | std > 3.5/255 且每秒變化 > 0.002（實測 5.9／0.0056） |
-| R15 | 粒子池 | `node tests/verify.js --full` | 機器運轉時粒子 active > 0，全部停用後歸零（M6 才接上，煙與火花由粒子池接手） | M6：0 < active ≤ 1024、停用 60 s 後 = 0 |
+| R15 | 粒子池 | `node tests/verify.js --full` | 機器運轉時粒子 active > 0，全部停用後歸零（M6 才接上，煙與火花由粒子池接手） | M6：0 < active ≤ 1024、停用 60 s 後 = 0（實測轉動的機器旁 2.5 s 後 **70／1024** 存活、共 spawn 544、45/s、0 次拒發；整池只有 1 次 draw：70 存活、把發射率拉到 6000/s 讓池滿（1022 存活、拒 667）、與歸零後都是 19 draw／幀；發射率歸 0 後**等滿 60 s：0 存活、1024 個 slot 全數回到 free list**） |
 | R16 | PBR 材質差異 | `node tests/verify.js --full` | 同一太陽下金屬環與岩壁各取 32×32 patch，比較峰值亮度與接近峰值的面積比例 | 峰值差 > 15%，岩面 > 60% 面積接近峰值、金屬 < 35%（實測 243 vs 175、6.2% vs 100%） |
 
 ## G GPU compute 場模擬
@@ -117,14 +117,14 @@
 
 | id | 項目 | 指令 | 預期結果 | 門檻 |
 |---|---|---|---|---|
-| P01 | GPU timestamp 可用 | `node tests/perf.js` | timestamp-query 要求成功且非同步讀回，跳過的幀不阻塞渲染 | 讀回率 ≥ 95% |
-| P02 | 主量測流程 | `node tests/perf.js` | 3 次 × 60 s，帶 `--disable-gpu-vsync --disable-frame-rate-limit`，每次輸出 avg/p50/p99/p99.9/p100 的 CPU、GPU 與 max | 三次都完成並寫出 `_perf/runN.csv` |
-| P03 | 標準：p50 | `node tests/perf.js` | 取 3 次 max(CPU,GPU) 序列的 p50 後算中位數 | 中位數 ≤ 11 ms |
-| P04 | 標準：p99 | `node tests/perf.js` | 同上取 p99 | 中位數 ≤ 16 ms |
-| P05 | 標準：99.9 百分位 | `node tests/perf.js` | 同上取 p99.9，並回報最差單幀 p100 | 中位數 ≤ 30 ms |
-| P06 | vsync 開啟的幀節奏 | `node tests/perf.js --vsync` | 3 次 × 60 s 的幀間隔統計與掉幀率 | 掉幀（> 2.5× 中位數）< 0.5%、p99 ≤ 1.5× 更新週期 |
-| P07 | 壓力場景內容成立 | `node tests/perf.js` | 每 5 s 取樣：物品、管格、機器、後處理開關都要在標準之上 | items ≥ 2000、pipes ≥ 300、machines ≥ 140、後處理全開 |
-| P08 | 邏輯不被渲染拖慢 | `node tests/perf.js` | 實際 TPS 與追丟（drop）計數 | TPS ≥ 29.5、追丟 < 1% |
+| P01 | GPU timestamp 可用 | `node tests/perf.js` | timestamp-query 要求成功且非同步讀回，跳過的幀不阻塞渲染 | 讀回率 ≥ 95%（實測 **100.0%**：3 個視窗 3472/3471、3460/3456、3472/3470，0 次 mapAsync 失敗；三次共 41,545 幀、其中 10,397 幀蓋章——每 4 幀取一樣本，其餘 31,151 幀不蓋章也不阻塞，讀回走自己的計數器、不進 G04 的正式路徑） |
+| P02 | 主量測流程 | `node tests/perf.js` | 3 次 × 60 s，帶 `--disable-gpu-vsync --disable-frame-rate-limit`，每次輸出 avg/p50/p99/p99.9/p100 的 CPU、GPU 與 max | 三次都完成並寫出 `_perf/runN.csv`（實測 13,848／13,828／13,869 幀，各 60.3 s ≈ 230 fps，ring 未爆；輸出 `_perf/run1..3.csv`，逐幀 `frame,cpuMs,gpuMs,gapMs` ＋每 5 s 一行 `# sample`） |
+| P03 | 標準：p50 | `node tests/perf.js` | 取 3 次 max(CPU,GPU) 序列的 p50 後算中位數 | 中位數 ≤ 11 ms（實測 **4.20 ms**，三次 4.20／4.20／4.20） |
+| P04 | 標準：p99 | `node tests/perf.js` | 同上取 p99 | 中位數 ≤ 16 ms（實測 **9.00 ms**，三次 8.60／9.00／9.10；CPU 面 p99 8.60／8.90／9.10） |
+| P05 | 標準：99.9 百分位 | `node tests/perf.js` | 同上取 p99.9，並回報最差單幀 p100 | 中位數 ≤ 30 ms（實測 **10.60 ms**，三次 10.60／12.50／10.50；最差單幀 p100 41.80 ms，是解鎖幀率下的一次 shader/cache 抖動） |
+| P06 | vsync 開啟的幀節奏 | `node tests/perf.js --vsync` | 3 次 × 60 s 的幀間隔統計與掉幀率 | 掉幀（> 2.5× 中位數）< 0.5%、p99 ≤ 1.5× 更新週期（實測 3 個視窗都穩在 **5.60 ms 間距 = 179～180 Hz**、各 10,836 幀；最壞掉幀比例 **0.000%**，最壞 p99 5.70 ms（上限 8.4 ms）、p100 11.2 ms） |
+| P07 | 壓力場景內容成立 | `node tests/perf.js` | 每 5 s 取樣：物品、管格、機器、後處理開關都要在標準之上 | items ≥ 2000、pipes ≥ 300、machines ≥ 140、後處理全開（實測 18 個取樣裡最差：**items 2946、管格 302、機器 155、bloom＋shadow＋haze 全開**；M6 之前只有機器 31／管 24，不足，已在 `buildPressure()` 補機器農場與兩層管架） |
+| P08 | 邏輯不被渲染拖慢 | `node tests/perf.js` | 實際 TPS 與追丟（drop）計數 | TPS ≥ 29.5、追丟 < 1%（實測 **30.01 ticks/s**、181 s 內 **0 追丟（0.00%）**） |
 
 ## S 交付檔與體積
 
@@ -132,8 +132,8 @@
 |---|---|---|---|---|
 | S01 | 單一自含檔案 | `node tools/check.js` | dist/index.html 存在、無 script src、link、fetch、css url() | 全部通過（FAIL 數 = 0） |
 | S02 | 無第三方引擎 | `node tools/check.js` | 無 three、babylon、playcanvas、gl-matrix、jsdelivr、unpkg 字樣 | 命中數 = 0 |
-| S03 | 檔案大小 | `node tools/check.js` | 回報原始與 gzip 位元組數（Node zlib level 9） | raw ≤ 1500000 B、gzip ≤ 450000 B |
-| S04 | minify 版可執行 | `node tests/verify.js --full` | dist/index.min.html 載入無錯誤並通過 R03、R07、R08 抽驗 | 3 條抽驗全綠、回報 min 與 min+gzip |
+| S03 | 檔案大小 | `node tools/check.js` | 回報原始與 gzip 位元組數（Node zlib level 9） | raw ≤ 1500000 B、gzip ≤ 450000 B（M6 實測 raw **323,293 B**、gzip **99,134 B**；M5 是 286,756／87,022，增加的是粒子池、選單與 timestamp） |
+| S04 | minify 版可執行 | `node tests/verify.js --full` | dist/index.min.html 載入無錯誤並通過 R03、R07、R08 抽驗 | 3 條抽驗全綠、回報 min 與 min+gzip（實測 min **167,762 B**、min+gzip **59,983 B**，三條抽驗在 `--full` 內綠） |
 | S05 | 沒有佔位入口 | `node tools/check.js` | 無 TODO/FIXME/not implemented；UI 每個按鈕模擬點擊一次都要有反應 | 無效入口 = 0（實測 `tools/check.js` 三項掃描皆 clean；14 顆按鈕 `.click()` 全部把 `hud.slot()` 切成自己的編號，且每顆的副標都是即時配方文字，例：`up one level`、`3O->2P 2s <90C`、`2P+30A->1C 3s <95C`） |
 | S06 | 雙擊即玩 | `node tests/verify.js --full` | 以 file:// 開啟 10 秒內進入關卡 1、可建造、無錯誤 | 10 s 內 ready 且能放置 1 個建築（實測 **2,535 ms** ready：`scene = "level 1"`、目標文字已顯示、在礦脈格放下一台採礦機（建築 0 → 1）、無 page error。開機預設就是關卡 1，`?level=2`／`?level=3` 換關，`?scene=showcase`／`?scene=pressure` 保留給渲染量測） |
 
@@ -164,4 +164,8 @@
   `?scene=pressure` 是 R04／Z03 的壓力場景。三個瀏覽器群組各自帶自己要的參數。
 - **瀏覽器**：效能以 `%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe`（158）為準，
   Edge 158 另跑一次 `test:full` 當相容性檢查（不作為 P 組判定）。
+  **本機沒有安裝 Chrome**（只有 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`
+  = Microsoft Edge 158.0.4370.61，`tools/cdp.js` 的候選清單也是它優先），所以 P 組的實測數字
+  全部來自 **Edge 158**；同世代的 Chromium 引擎，換成 Chrome 只需設 `BROWSER` 環境變數後重跑
+  `node tests/perf.js`。
 

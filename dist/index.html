@@ -6088,6 +6088,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       toggle: function () { return menu ? menu.toggle() : 0; },
       pick: function (n) { return menu ? menu.pick(n | 0) : 0; },
       isOpen: function () { return menu ? menu.isOpen : 0; },
+      seed: function () { return menu ? menu.seed() : ''; },
       // Typing a seed and pressing Enter: the level is rebuilt on top of another world.
       setSeed: function (txt) {
         if (!menu) return 0;
