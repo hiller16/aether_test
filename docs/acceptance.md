@@ -55,19 +55,19 @@
 
 | id | 項目 | 指令 | 預期結果 | 門檻 |
 |---|---|---|---|---|
-| W01 | 命令記錄 | `node tests/logic.js` | 建造、拆除各 1 筆、藍圖貼上 = N 筆 BUILD，日誌長度與實際指令一致 | 逆序撤銷後 stateHash = 初始值 |
-| W02 | 雙跑確定性 | `node tests/logic.js` | 同 seed + 同操作序列跑兩次到 900 tick | 兩個 stateHash 逐位元相同 |
-| W03 | 跨環境確定性 | `node tests/verify.js --full` | Node 24 與 Chrome 158 跑同一 ops[] 到 tick 600 | 兩邊 stateHash（hex）相同 |
-| W04 | 倒帶後再前進一致 | `node tests/logic.js` | 跑到 600 → 倒帶到 300 → 不輸入新操作再跑到 600 | hash = 基準 600 的 hash |
-| W05 | 倒帶涵蓋建造與拆除 | `node tests/logic.js` | t=200 建 8 格帶、t=400 拆 3 格，倒帶到 t=300 時 8 格都在 | 再前進到 700 的 hash = 基準 hash |
-| W06 | 倒帶深度上限 | `node tests/logic.js` | 從 t=1500 按住 Z 一路回退，停在視窗最遠端 | 回退量 = 900 ±1 tick |
-| W07 | 倒帶速度看得見 | `node tests/verify.js --full` | 按住 Z 的 2 實秒內回退多個遊戲秒 | ≥ 8× 實速（以 tick 差/實秒量測） |
-| W08 | 流體與熱也被倒帶 | `node tests/logic.js` | 倒帶前後比較 cellFlow 與 cellTemp 的子雜湊 | 兩者逐位元相同（含 forge 溫度梯度） |
-| W09 | 倒帶中不接受建造 | `node tests/verify.js --full` | 按住 Z 期間下達建造指令被忽略，放開後可建 | 命令筆數不增加、放開後 +1 |
-| W10 | 藍圖複製 | `node tests/logic.js` | 5×4 框選 18 個建築貼到空區，類型與相對位置全對 | 18/18 正確、帶上物品 = 0 |
-| W11 | 藍圖以 90° 旋轉 | `node tests/logic.js` | 同一藍圖以 90、180、270° 貼上，拓撲與手算預期相同 | cellNext/cellInMask 雜湊 = 預期，含分流器朝向 |
-| W12 | 貼上受建造規則限制 | `node tests/logic.js` | 與既有建築重疊、出界或支撐不足時整塊拒絕 | 不留半套、stateHash 完全不變 |
-| W13 | 倒帶後分叉的確定性 | `node tests/logic.js` | 倒帶到 300 後插入 3 個新建造，再跑 300 tick | hash = 從頭用新序列跑的 hash |
+| W01 | 命令記錄 | `node tests/logic.js` | 建造、拆除各 1 筆、藍圖貼上 = N 筆 BUILD，日誌長度與實際指令一致 | 逆序撤銷後 stateHash = 初始值（實測日誌 4 筆、cmdTick 61/121；撤銷 4 筆後 tick 回 0、hash 3607277446 = 初始值；藍圖貼上 = 18 筆 BUILD 見 W10） |
+| W02 | 雙跑確定性 | `node tests/logic.js` | 同 seed + 同操作序列跑兩次到 900 tick | 兩個 stateHash 逐位元相同（實測三個檢查點 1027505028 / −780147522 / 72622970 全等；換 seed 得 89400589 ≠ 72622970） |
+| W03 | 跨環境確定性 | `node tests/verify.js --full` | Node 24 與 Chrome 158 跑同一 ops[] 到 tick 600 | 兩邊 stateHash（hex）相同（實測 chrome 0x99a58b4a = node 0x99a58b4a，seed 20261208、19 ops、600 tick；頁面真的模擬出 5 台機器、14 筆建造） |
+| W04 | 倒帶後再前進一致 | `node tests/logic.js` | 跑到 600 → 倒帶到 300 → 不輸入新操作再跑到 600 | hash = 基準 600 的 hash（實測 1531863626 = 1531863626；倒帶正好落在 tick 300 的影格，重播 0 tick） |
+| W05 | 倒帶涵蓋建造與拆除 | `node tests/logic.js` | t=200 建 8 格帶、t=400 拆 3 格，倒帶到 t=300 時 8 格都在 | 再前進到 700 的 hash = 基準 hash（實測 t=420 剩 5 格、倒帶到 300 時 8 格都在；700 tick hash 1189286269 = 基準） |
+| W06 | 倒帶深度上限 | `node tests/logic.js` | 從 t=1500 按住 Z 一路回退，停在視窗最遠端 | 回退量 = 900 ±1 tick（實測 225 幀從 1500 退到視窗最遠端 600，正好回退 900 tick） |
+| W07 | 倒帶速度看得見 | `node tests/verify.js --full` | 按住 Z 的 2 實秒內回退多個遊戲秒 | ≥ 8× 實速（以 tick 差/實秒量測）（實測 2.014 s 回退 543 tick = 8.99× 實速，tick 644 → 101） |
+| W08 | 流體與熱也被倒帶 | `node tests/logic.js` | 倒帶前後比較 cellFlow 與 cellTemp 的子雜湊 | 兩者逐位元相同（含 forge 溫度梯度）（實測 cellFlow 子雜湊 3839464613 相同、台面流量 120.0 u/s；cellTemp 3657307973 相同，forge 25.7 °C、熔爐 26.9 °C、環境 20 °C） |
+| W09 | 倒帶中不接受建造 | `node tests/verify.js --full` | 按住 Z 期間下達建造指令被忽略，放開後可建 | 命令筆數不增加、放開後 +1（實測按住期間日誌 0 → 0、放開後 0 → 1，該格 kind = 2） |
+| W10 | 藍圖複製 | `node tests/logic.js` | 5×4 框選 18 個建築貼到空區，類型與相對位置全對 | 18/18 正確、帶上物品 = 0（實測 18 格的 kind 與朝向逐格相符、日誌 +18；來源 8 件在線上、複製後 0 件、世界總數 11 不變。頁面端另測：5 件長條轉 90° 貼到 5/5 空格，日誌 1 → 6） |
+| W11 | 藍圖以 90° 旋轉 | `node tests/logic.js` | 同一藍圖以 90、180、270° 貼上，拓撲與手算預期相同 | cellNext/cellInMask 雜湊 = 預期，含分流器朝向（實測 90/180/270 三次的 cellNext、cellNext2、cellInMask 三個雜湊都與「同一份配置手動擺放」的世界相同；18 格位置與朝向逐格等於手算映射 (dx,dy)→(h−1−dy,dx)；分流器四個轉向的兩個輸出埠都指向複製後的帶子） |
+| W12 | 貼上受建造規則限制 | `node tests/logic.js` | 與既有建築重疊、出界或支撐不足時整塊拒絕 | 不留半套、stateHash 完全不變（實測重疊／出界／無支撐各自回傳 0 筆，拒絕碼 1／2／4；三次之後 hash 與日誌一字未動，之後仍能把同一塊貼成功） |
+| W13 | 倒帶後分叉的確定性 | `node tests/logic.js` | 倒帶到 300 後插入 3 個新建造，再跑 300 tick | hash = 從頭用新序列跑的 hash（實測日誌筆數與新序列相同，hash 451025410 = 451025410） |
 
 ## R 渲染（無頭 Chrome 158，真 GPU）
 

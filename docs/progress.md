@@ -2,9 +2,9 @@
 
 ## 0. 現在在哪
 
-**M3 GPU 場模擬完成**（G 組 6 條 + R09 + Z03/Z04 全綠，`node tests/verify.js --full` 119/119），
-tag `aether-m3`。每幀 4 個 compute pass／4 次 dispatch + 18 個 draw call。
-下一步 M4 倒帶與藍圖（命令模式 M1 已綁好）。
+**M4 倒帶與藍圖完成**（W 組 13 條全綠，`node tests/verify.js --full` 142/142），tag `aether-m4`。
+按住 Z 以 9× 實速回退 30 s 視窗；B 框選 → R 轉向 → 左鍵整塊貼上，全部走命令日誌。
+下一步 M5 關卡與介面（HUD 已有倒帶列，任務／目標清單尚未接）。
 
 | 里程碑 | 狀態 |
 |---|---|
@@ -14,7 +14,7 @@ tag `aether-m3`。每幀 4 個 compute pass／4 次 dispatch + 18 個 draw call�
 | M1 邏輯核心 | **完成**（54 條邏輯斷言 + Z01/Z02，`npm test` 90/90） |
 | M2 基本渲染 | **完成**（R 組 19 條，`--full` 109/109，每幀 14 draw call） |
 | M3 GPU 場模擬 | **完成**（G01–G06、R09、Z03、Z04；`--full` 119/119，每幀 18 draw call） |
-| M4 倒帶與藍圖 | 未開始 |
+| M4 倒帶與藍圖 | **完成**（W01–W13；`--full` 142/142，倒帶 8.99× 實速、藍圖 18/18 格） |
 | M5 關卡與介面 | 未開始 |
 | M6 打磨與效能 | 未開始 |
 
@@ -278,8 +278,103 @@ G02／G03／G06／R09／Z04 的比例與計數每次都在同一位數。
 3. 渲染端要能在「回放中」保持畫面合理（場的邊界條件跟著回放走，`upload()` 每 tick 一次即可）。
 4. 驗收：`node tests/logic.js` 加 W 組、`--full` 補 R14（回放期間不得出現 GPU 錯誤／不破圖）。
 
-## 5. 接手必讀
+## 5. M4 做了什麼（倒帶與藍圖）
 
+1. `src/sim.js`：命令日誌換成**雙游標**——`cmdWrite` 是目前寫到哪、`cmdTail` 是日誌高水位，再加一個
+   `forked` 旗標。原本 `replayTo()` 在載入影格時把 `cmdWrite = cmdFirst`，等於把影格之後的命令丟掉，
+   倒帶再往前走就少了一截（W04 一定紅）；現在 `rewindTo()` 保留全部命令，往前走時那些命令會在
+   **原本的 tick** 再套一次，結果與從未倒帶過完全相同。`forked` 之後若下達**新**命令，
+   `pushCommand` 先截斷未來那一段再 append，所以分叉只留一條（W13）。
+2. `src/sim.js` 新增：`rewindTo(sim, target)`（載入 ≤ target 的最新影格 → 重播到 target）、
+   `rewindFloor(sim) = max(最舊影格 tick, tick − REWIND_TICKS)`、`undoLast(sim)`、
+   `journalLength(sim)`、`runOps(seed, ops, ticks)`（資料驅動，Node 與網頁跑同一份資料）；
+   `create()` 補存一次影格，否則 t < 30 無處可退。
+3. `src/main.js`：左鍵建造、`X`／shift-click 拆除一律改走 `SIM.pushCommand`，世界只從
+   `applyCommand` 被改（點擊在下一個 tick 生效，33 ms 肉眼看不出來；`applyCommand` 會再檢查一次
+   `canBuild`）。按住 Z 時 `frame()` 用 `rewindTo` 取代 `step()`，`REWIND_RATE = 9`（9× 實速），
+   單幀超過 `REWIND_SLOW = 1/45 s` 就減半；倒帶期間 `act()` 直接 return（W09）、
+   `FIELD.upload()` 與 `snapshotPrev()` 改成每**幀**一次。HUD 多一列 `REWIND −x.x s of 30`。
+   測試 hook：`__aether.journal()`、`__aether.buildAt(cell, kind, rot)`、`__aether.rewindHold(0/1)`、
+   `__aether.rewindFloor()`、`__aether.bp`。
+4. `src/blueprint.js`（新模組，manifest 排在 `grid.js` 之後）：`select / rotate / plan / paste /
+   targetAt / targets / clearBP`。旋轉是整數映射（`turn=1` → `(dx,dy) → (h−1−dy, dx)`，
+   `turn=2` → `(w−1−dx, h−1−dy)`，`turn=3` → `(dy, w−1−dx)`），新朝向 `(storedRot + turn) & 3`
+   ——分流器的朝向就是這樣帶過去的（W11）。`paste` 先把整塊標進 `selMask`、逐格 `canBuild`，
+   **全部**通過才記錄 N 筆 `BUILD`；任何一格不過 → 0 筆命令、狀態一個位元都不動（W12）。
+   物品與機器槽不複製（W10「帶上物品 = 0」）。
+5. `src/grid.js`：`canBuild(s, cell, kind, rot, extra)` 多一個佔用遮罩參數，只有**鄰居**支援檢查把
+   遮罩當成已蓋，自身佔位檢查不看遮罩 → 一整塊一起貼時不會自己擋自己。原本的 4 參數呼叫不受影響。
+6. 測試：`tests/logic.js` 加 W01/W04/W05/W06/W08/W13/W10/W11/W12（16 條，連同 M1 的 W02 共 18 條）；
+   新增 `tests/ops.js`（W03 共用的 19 筆 ops 表，seed 20261208／600 tick）與 `tests/rewind.js`
+   （瀏覽器端 W03/W07/W09 + 藍圖貼上煙霧，6 條 + 1 條「無 page error」），兩者都已掛進
+   `tests/verify.js --full`。
+
+### 5.1 M4 驗證（實際跑過的指令與輸出）
+
+| 指令 | 結果 |
+|---|---|
+| `node tests/logic.js` | `1..70` → `# 70/70 passed`（W 組 18 條在內） |
+| `node tests/rewind.js` | `# 7/7 passed`（無頭 Chrome，真 GPU） |
+| `node tools/hotscan.js` | `hotscan: 4 region(s), 488 line(s) checked, 0 hit(s)`（Z01 不退步） |
+| `node tests/verify.js` | `# 106/106 passed (fast, no browser)` |
+| `node tests/verify.js --full` | `# 142/142 passed (with browser)`（M3 時是 119，M4 加 23 條） |
+| `node tools/build.js` | `dist/index.html raw 230783 B (225.4 KiB) / gzip 69723 B`；min 126346 / gzip 45012 |
+| `node tools/check.js` | 全 ok（自含、無第三方引擎、無 TODO、WebGPU、無 WebGL、大小在預算內） |
+
+關鍵實測值（都寫進 `docs/acceptance.md` 的門檻欄）：
+
+- **W03** 跨環境：chrome `0x99a58b4a` = node `0x99a58b4a`（19 ops／600 tick），頁面那次真的模擬出
+  5 台機器、14 筆建造，不是空跑。
+- **W06/W07**：`rewindFloor` 讓按住 Z 從 t=1500 正好退 900 tick；瀏覽器實測 2.014 s 退 543 tick
+  = **8.99× 實速**（門檻 8×）。
+- **W08**：倒帶到 300 再重播到 600，`cellFlow` 子雜湊 3839464613 相同（台面 120.0 u/s）、
+  `cellTemp` 3657307973 相同（forge 25.7 °C、熔爐 26.9 °C、環境 20 °C）。
+- **W10/W11**：5×4 框選 18 格貼到空區，18/18 的 kind 與朝向逐格相符、日誌 +18；來源 8 件物品在線上、
+  複製後 0 件、世界總數 11 不變。90/180/270 三個轉向的 `cellNext`、`cellNext2`、`cellInMask`
+  三個雜湊都與「同一份配置用手動擺放」的世界相同。
+- **W12**：重疊／出界／無支撐各自回傳 0 筆（拒絕碼 1／2／4），三次之後 hash 與日誌一字未動。
+
+### 5.2 M4 踩到的坑與設計要點（值得寫進最終報告）
+
+- **影格重播會吃掉命令**：`replayTo()` 把 `cmdWrite` 拉到 `cmdFirst` 是對的（正常載入影格要丟掉的
+  是「已經套過、還沒到 tick」的舊命令），但倒帶需要的是「留著將來的命令」。雙游標（高水位
+  `cmdTail`）把這兩件事分開，`forked` 只負責在分叉時丟未來。
+- **倒帶期間絕對不能跑 `step()`**：世界在往回走，前進一步等於自己跟自己搶；`FIELD.upload()` 和
+  `snapshotPrev()` 也要從每 tick 改成每幀一次，否則插值會把倒帶抹成一團糊。
+- **影格環綁不住視窗**：環是 `KF_DEPTH = 32 × 30 = 960` tick，視窗是 `REWIND_TICKS = 900`，
+  所以 W06 的 900 由 `rewindFloor()` 決定，不是由環決定；環只決定「最早能退到哪」。
+- **藍圖的原子性要在記錄之前完成**：先全部 `canBuild`、再全部 `pushCommand`。順序反過來就會在
+  第 7 格失敗時留下前 6 格（W12 要求 `stateHash` 完全不變）。
+- **貼上 = N 筆 `BUILD`，不是一筆複合命令**：所以倒帶／重播／分叉完全不需要為藍圖開特別路徑，
+  W13 對藍圖也自動成立。
+- **遮罩只給鄰居檢查用**：如果自身佔位也看遮罩，第一格會因為「自己已經在遮罩裡」而被自己擋掉。
+- **跨環境確定性的前提是資料同源**：ops 表只有一份（`tests/ops.js`），Node 用 `require`、
+  頁面由測試把同一份 JSON 傳進去。兩邊各寫一套腳本的話，hash 相同只能證明運氣好。
+
+### 5.3 M4 尚未做／取捨（老實寫）
+
+- **框選是 2D（同一層 z）**，沒有 3D 體積框；選取框也沒有高亮繪製，只有 HUD 文字與錨點幽靈（M6 打磨）。
+- **藍圖不帶物品、不帶機器槽內容、不帶管線裡的流體**（W10 只要求「帶上物品 = 0」）。
+- **倒帶沒有時間軸 UI**，只有按住 Z；也沒有「播放／暫停／逐 tick」，放開就從現在的位置往前走。
+- **`PASTE_MARK` 命令碼保留但沒啟用**；`tickCmdStart/tickCmdEnd` 仍是預留欄位（命令靠 `cmdTick` 排程）。
+- **R14 在 M2 就驗過**，M4 只在 `--full` 裡重跑確認不退步，不當作新工作宣稱。
+- Z05–Z07（negative、重啟、載入時間）與 HUD／關卡介面仍未接（M5–M6）。
+
+### 5.4 下一步（M5 關卡與介面）
+
+1. 任務／目標清單與結算畫面（主計畫 §10），HUD 目前只有文字列。
+2. 開局選單與世界種子輸入框；`runOps` 已經是資料驅動，可以直接拿來當關卡定義的格式。
+3. 藍圖要能存進「槽」（`BP_MAX = 1024` 已預配置），並支援多個槽切換。
+4. 驗收：H 組（介面／流程）＋ Z05–Z07。
+
+## 6. 接手必讀
+
+- **命令是唯一的世界修改入口**（M4 起）：`main.js` 只 `pushCommand`，`applyCommand` 是唯一真的動
+  狀態的地方。M5 的任務、M6 的選單都要走這條路，否則那一類操作不會被倒帶、也不會進日誌。
+- **倒帶 = 影格 + 重播，`cmdTail` 是日誌高水位**：`rewindTo()` 保留命令、只有分叉時（`forked`）
+  由 `pushCommand` 丟掉未來。把 `cmdWrite` 直接歸零的「捷徑」會讓 W04/W13 變紅。
+- **`BP.plan()` 是乾跑**（回傳能貼的格數、把拒絕碼寫進 `info().fail`），HUD 幽靈的綠/紅就是它；
+  真的落地用 `BP.paste(..., commit=1)`，兩者共用同一個 `canBuild` 迴路，不會預覽說可以、貼下去失敗。
 - **場只是裝飾**：只有 `src/field.js` 碰 GPU，遊戲數值一律留在 CPU。要讓更多零件讀場，
   只要在 `render.js` 的 `FIELD_SEL` 加一項（`sel` 1 = 流體、2 = 熱），shader 不用改。
 - **一幀要搬偶數次**（A→B、B→A、A→B、B→A）：`fieldA` 永遠是「本幀結果」，渲染端才只需要一份

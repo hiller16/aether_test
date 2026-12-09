@@ -48,8 +48,9 @@
 
 ### 3. 按住 Z 的驅動（W07/W09，瀏覽器）
 
-`frame()` 裡倒帶取代前進：`target = max(floor, tick − RATE·dt·TPS)`，`RATE = 8`（8× 實速）；
-單幀重播長度 > 32 tick 就降成 4×（主計畫 §16 風險 6），放開 Z 恢復正常步進。
+`frame()` 裡倒帶取代前進：`target = max(floor, tick − RATE·dt·TPS)`，`RATE = 9`（9× 實速，
+實測 8.99×，門檻 8× 留一點餘裕）；單幀時間超過 `REWIND_SLOW = 1/45 s`（45 ms）就減半，
+因為一次倒帶幀要重載影格＋重播，比正常步進貴（主計畫 §16 風險 6）。放開 Z 恢復正常步進。
 倒帶期間：不跑 `step()`（世界在往回走）、`FIELD.upload()` 每幀一次（不是每 tick）、
 `snapshotPrev()` 每幀一次（不然插值會把倒帶抹成一團）。
 `act()` 在倒帶期間直接 return → 命令筆數不變（W09）。

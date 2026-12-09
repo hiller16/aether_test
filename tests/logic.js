@@ -927,7 +927,7 @@ function run(add, AF) {
     runTo(sim, 600);
     add('W13 three builds issued after a rewind match a fresh run of the new sequence',
       sim.s.cmdWrite === straight.s.cmdWrite && S.stateHash(sim) === S.stateHash(straight),
-      'journal ' + sim.s.cmdWrite + ' vs ' + straight.s.cmdWrite + ', hash ' +
+      'journal ' + sim.cmdWrite + ' vs ' + straight.cmdWrite + ', hash ' +
       S.stateHash(sim) + ' want ' + S.stateHash(straight));
   }
 
@@ -1049,6 +1049,28 @@ function run(add, AF) {
       portOk === 4 && ports0[0] === cell(7, 10, 2) && ports0[1] === cell(6, 11, 2),
       portOk + '/4 turns, original ports ' + ports0[0] + '/' + ports0[1] +
       (pDetail.length ? ', ' + pDetail.slice(0, 2).join(' ') : ''));
+
+    // What the acceptance row actually asks for: a hash of the topology arrays, of a world holding
+    // the pasted block against a world where the rotated layout was placed by hand.
+    let hashOk = 0, hDetail = [];
+    for (let t = 1; t <= 3; t++) {
+      const a = mk(149); flat(a, 2, 6, 24, 24, 2); buildBox(a, 6, 10, 2); run_(a, 1);
+      BP.select(a, 6, 10, 2, 10, 13); BP.paste(a, 16, 18, 2, t, 1); run_(a, 2);
+      const b = mk(149); flat(b, 2, 6, 24, 24, 2); buildBox(b, 6, 10, 2);
+      for (const e of BOX) {
+        const p = turnMap(e[0], e[1], BOX_W, BOX_H, t);
+        B(b, 16 + p[0], 18 + p[1], 2, e[2], (e[3] + t) & 3);
+      }
+      run_(b, 2);
+      const same = partHash(a.s.cellNext) === partHash(b.s.cellNext) &&
+        partHash(a.s.cellNext2) === partHash(b.s.cellNext2) &&
+        partHash(a.s.cellInMask) === partHash(b.s.cellInMask);
+      if (same) hashOk++;
+      else hDetail.push('t' + t + ' ' + partHash(a.s.cellNext) + ' vs ' + partHash(b.s.cellNext));
+    }
+    add('W11 the pasted block carries the same topology hash as the same layout placed by hand',
+      hashOk === 3, hashOk + '/3 turns have identical cellNext, cellNext2 and cellInMask hashes' +
+      (hDetail.length ? ', ' + hDetail.join(' ') : '') + ' (18 pieces, 5x4 box rotated)');
   }
 
   // ---- W12 a rejected block leaves the world alone ---------------------------
