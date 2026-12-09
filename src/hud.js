@@ -234,6 +234,9 @@
       (c.fps || 0).toFixed(0) + ' fps');
     setText('dash.items', hud.rate.toFixed(1) + ' /min');
     setText('dash.cpu', c.cpuP50.toFixed(2) + ' / ' + c.cpuP95.toFixed(2) + ' ms');
+    // The GPU row shows the last frame time the timestamp query handed back (P01). An adapter
+    // without the feature, or a frame whose read back was still in flight, keeps the row grey.
+    hud.gpuMs = c.gpuMs || 0;
     setText('dash.gpu', hud.gpuMs > 0 ? hud.gpuMs.toFixed(2) + ' ms' : 'not measured');
     setText('dash.draw', c.draws + ' / ' + LV.DRAWS);
     setText('dash.inst', '' + c.instances);

@@ -95,6 +95,16 @@
       return { active: p.active, max: p.max, drawn: ren.nParticles, rate: p.rate,
         spawned: p.spawned, dropped: p.dropped, free: p.freeTop, on: ren.particleOn };
     },
+    // P01: the timestamp ledger. issued is how many frames asked for a query, read how many came
+    // back, skipped how many frames had to be drawn without one because the ring was still full.
+    timestamps: function () {
+      const t = gpu && gpu.ts;
+      if (!t) return null;
+      return { on: t.on, issued: t.issued, read: t.read, skipped: t.skipped, maps: t.maps,
+        failed: t.mapsFailed, last: t.last, max: t.max };
+    },
+    // P08: the world clock and the ticks a long frame cost it.
+    clock: function () { return { tick: sim ? sim.tick : 0, dropped: tickDrop }; },
     // The island shell in the geometry buffer: how wide it is, how much of it is in use and a
     // fingerprint of its contents, so a test can prove a level load replaced it (S06/S07).
     island: function () {
@@ -194,6 +204,7 @@
   const ghostXYZ = new Int32Array(3);   // placement cell of the ghost, for the paste anchor
   let bpAnchor = -1;                    // first corner of a selection, -1 while marking
   let acc = 0, last = 0, gameT = 0, hudAt = 0, fpsAt = 0, framesMark = 0, fps = 0;
+  let tickDrop = 0;                   // ticks the world could not run because one frame was long
   const HUD_PERIOD = 250;              // the interface clock: 4 Hz (acceptance Z05)
   // Hold Z runs the world backwards (plan 9.1). REWIND_RATE is in game ticks per real tick, so 9
   // means a little over nine times realtime: the acceptance gate is 8x and the measurement of a
@@ -348,34 +359,76 @@
     G.rebuildTopology(s);
   }
 
-  // ---- pressure scene (?scene=pressure, spec section 3) -------------------------
-  // One serpentine of 27 rows snakes across the island and 54 miners pour onto it from the two
-  // free edges, while a single furnace at the end is the bottleneck. Inflow is ten times the sink,
-  // so every belt packs to the 0.25 m minimum gap and the frame ends up carrying over 2000 items.
+  // ---- pressure scene (?scene=pressure, spec section 3, acceptance P07) ---------
+  // Item, machine and fluid load at once, so a measured frame carries all of them:
+  //   serpentine  27 rows of 27 belts, a miner on each free end and one furnace at the tail.
+  //               Inflow is ten times the sink, so every belt packs to the 0.25 m minimum gap
+  //               and the frame carries over 2000 items (2450 measured at HEAD of M5).
+  //   bank        four rows of seven self fed [miner, belt, furnace, forge] units south of it,
+  //               plus a column of forges on the east side. The bank is what P07's machine
+  //               count asks for; a unit makes 1 ore per 27 ticks against 3 ore per 60 for its
+  //               furnace, so it idles between cycles, which is exactly the on/off heat pattern
+  //               the heat model costs per tick.
+  //   pipe rack   the leftover columns at ground level and a deck one level above the bank and
+  //               the east column, fed by pumps standing on tagged cells. A pipe stack links the
+  //               two tiers through the vertical neighbour, so the solver carries pressure the
+  //               length of the island instead of around one corner.
   function buildPressure(sim) {
     const s = sim.s, G = AF.GRID;
     const at = (x, y, z) => x + L.GRID_X * (y + L.GRID_Y * z);
     const put = (x, y, z, kind, r) => { s.cellKind[at(x, y, z)] = kind | ((r || 0) << 4); };
-    G.flatten(s, 1, 0, 30, 30, 3);
+    const tag = (x, y, t) => { s.terrainTag[y * L.GRID_X + x] = t; };
+    G.flatten(s, 0, 0, 32, 32, 3);
     for (let i = 0; i < 27; i++) {
       const y = 1 + i, westEnd = (i & 1) === 1;
       for (let x = 2; x <= 28; x++) put(x, y, 3, K.BELT, westEnd ? 2 : 0);
       put(westEnd ? 2 : 28, y, 3, K.BELT, 1);          // the turn that feeds the next row
-      s.terrainTag[y * L.GRID_X + (westEnd ? 29 : 1)] = TAG.VEIN;
+      tag(westEnd ? 29 : 1, y, TAG.VEIN);
       put(westEnd ? 29 : 1, y, 3, K.MINE, westEnd ? 2 : 0);
     }
     put(28, 28, 3, K.FURNACE, 0);
     put(29, 28, 3, K.PORTAL, 0);
-    // Fluids stay busy as well: one water run cools the bottleneck furnace, one water and one
-    // aether run end in a closed cell so the solver has to hold pressure in a full network.
-    const tag = (x, y, t) => { s.terrainTag[y * L.GRID_X + x] = t; };
-    tag(25, 29, TAG.SPRING); put(25, 29, 3, K.PUMP, 0);
-    for (let x = 26; x <= 27; x++) put(x, 29, 3, K.PIPE, 0);
-    put(28, 29, 3, K.PIPE, 3);                     // turns south into the furnace
-    tag(1, 0, TAG.SPRING); put(1, 0, 3, K.PUMP, 0);
-    for (let x = 2; x <= 14; x++) put(x, 0, 3, K.PIPE, 0);
-    tag(16, 30, TAG.GEYSER); put(16, 30, 3, K.PUMP, 0);
-    for (let x = 17; x <= 24; x++) put(x, 30, 3, K.PIPE, 0);
+    // The bank: rows 28..31, seven units of four cells each (x = 0..27). The forge of every
+    // unit sits one cell under the rack, so it draws the fluid the pumps up there push.
+    for (let r = 0; r < 4; r++) {
+      const y = 28 + r;
+      for (let u = 0; u < 7; u++) {
+        const x = u * 4;
+        tag(x, y, TAG.VEIN);
+        put(x, y, 3, K.MINE, 0); put(x + 1, y, 3, K.BELT, 0);
+        put(x + 2, y, 3, K.FURNACE, 0); put(x + 3, y, 3, K.FORGE, 0);
+      }
+    }
+    for (let y = 1; y <= 27; y++) put(30, y, 3, K.FORGE, 0);
+    // Ground pipes: the two columns and the two rows the serpentine and the bank left free, each
+    // with a pump on a tagged cell at its head.
+    for (let y = 1; y <= 27; y++) {
+      put(0, y, 3, K.PIPE, 1);
+      put(31, y, 3, K.PIPE, 3);
+      if ((y & 1) === 0) put(29, y, 3, K.PIPE, 0);
+    }
+    for (let x = 1; x <= 27; x++) put(x, 0, 3, K.PIPE, 0);
+    tag(0, 0, TAG.GEYSER); put(0, 0, 3, K.PUMP, 0);
+    tag(28, 0, TAG.SPRING); put(28, 0, 3, K.PUMP, 0);
+    // One short run cools the bottleneck furnace from the side (the network R04 counts).
+    tag(26, 29, TAG.SPRING); put(26, 29, 3, K.PUMP, 0);
+    put(27, 29, 3, K.PIPE, 0); put(28, 29, 3, K.PIPE, 3);
+    // The rack: one level above the bank and above the two free columns, joined to the pumps by
+    // the pipe directly over each of them. Two holes keep it from shorting out the world: over
+    // (28,28) it would hand the bottleneck furnace the big network, and over the spring run in
+    // row 29 it would merge the two sources into one - R04 wants at least two networks.
+    for (let y = 28; y <= 31; y++) for (let x = 0; x <= 31; x++) {
+      if (y === 29 && x >= 26) continue;
+      if (y === 28 && x === 28) continue;
+      put(x, y, 4, K.PIPE, 0);
+    }
+    for (let y = 1; y <= 27; y++) {
+      put(29, y, 4, K.PIPE, 0); put(30, y, 4, K.PIPE, 0); put(31, y, 4, K.PIPE, 0);
+    }
+    for (let x = 0; x <= 31; x++) put(x, 0, 4, K.PIPE, 0);
+    // A second forge row stands in the middle of the north end of the rack: P07 wants 140
+    // machines, and these take the aether the pumps push without needing anything else.
+    for (let x = 1; x <= 28; x++) put(x, 31, 4, K.FORGE, 0);
     G.rebuildTopology(s);
   }
 
@@ -579,7 +632,7 @@
   // The object the HUD reads. Filled in place so the 4 Hz update allocates nothing either; the
   // only allocation left in the interface is the statistics object of a finished level.
   const hudCtx = {
-    sim: null, scene: '', fps: 0, cpuP50: 0, cpuP95: 0, draws: 0, instances: 0,
+    sim: null, scene: '', fps: 0, cpuP50: 0, cpuP95: 0, gpuMs: 0, draws: 0, instances: 0,
     reason: 0, reasons: REASONS, names: NAMES, rot: 0, shift: false, bp: '', cell: '',
     stats: null, hint: 'Enter next level'
   };
@@ -594,6 +647,7 @@
     hudCtx.fps = fps;
     hudCtx.cpuP50 = percentile(0.50);
     hudCtx.cpuP95 = api.cpuP95;
+    hudCtx.gpuMs = gpu && gpu.ts ? gpu.ts.last : 0;
     hudCtx.draws = ren.drawsLast;
     hudCtx.instances = ren.nParts + ren.nItems + ren.nClouds + ren.islandCount;
     hudCtx.reason = reason;
@@ -621,10 +675,14 @@
   // ---- frame -------------------------------------------------------------------
   function frame(now) {
     const t0 = performance.now();
-    let dt = (now - last) * 0.001;
+    const rawMs = last ? now - last : 0;      // the wall clock gap this frame is judged on (P06)
+    let dt = rawMs * 0.001;
     last = now;
     if (!(dt > 0)) dt = 0.001;
     if (dt > 0.25) dt = 0.25;
+    // A frame longer than a quarter second costs the world real game time: the accumulator is
+    // clamped, so those ticks are never run. P08 counts them instead of hiding them in fps.
+    if (dt === 0.25 && !api.freeze && !rewindHeld) tickDrop += (rawMs - 250) * 0.001 * L.TPS;
     acc += dt;
     // The particle clock: the same span the game clock advanced, so a frozen or rewinding world
     // holds its smoke in place instead of animating on top of a still picture (R13, R15).
@@ -679,6 +737,13 @@
     api.items = AF.SIM.countItems(sim);
     const cost = performance.now() - t0;
     api.cpuMs = cost;
+    // P01/P02/P06: one row of the measurement ring - the CPU span of this frame and the wall clock
+    // gap to the previous one. The GPU column is filled a few frames later by the timestamp read
+    // back (ts.index points at this row), which is why nothing here ever waits for the GPU.
+    if (gpu && gpu.perf) {
+      const perfIdx = gpu.perf.push(cost, rawMs);
+      if (ren.tsSlot >= 0 && gpu.ts) gpu.ts.index[ren.tsSlot] = perfIdx;
+    }
     ring[ringAt] = cost;
     ringAt = (ringAt + 1) % RING;
     if (ringFill < RING) ringFill++;
@@ -725,6 +790,10 @@
       const assets = AF.RENDER.makeAssets(sim);
       AF.GPU.init(gpu, assets);
       ren = AF.RENDER.attach(gpu, sim, assets);
+      // GPU timestamps cost a resolve and a map every few frames, so the measurement runs only
+      // when the address bar asks for it (?ts=1, tests/perf.js); every other group then keeps
+      // the production path untouched, which is exactly what G04 counts.
+      if (gpu.ts) gpu.ts.on = query.indexOf('ts=1') >= 0 ? 1 : 0;
       ren.ghostOn = 1;
       // The particle pool (R15) is allocated once here, next to every other boot time buffer.
       ren.pt = AF.PARTICLE.create();
@@ -740,7 +809,9 @@
       cam.sDist = cam.dist;
       // warm the world up so the first rendered frame is already a running factory; a level starts
       // at tick 0 because its own script is what builds it
-      const warm = scene === 'pressure' ? 2400 : (scene === 'showcase' ? 600 : 0);
+      // The pressure world has to show a jammed factory the moment it opens: with the tail
+      // furnace eating 3 ore a minute, over 2000 items (P07) need two minutes of inflow.
+      const warm = scene === 'pressure' ? 3300 : (scene === 'showcase' ? 600 : 0);
       for (let i = 0; i < warm; i++) AF.SIM.step(sim);
       bindInput();
       // The interface exists once the world does: every node it will ever own is made here.

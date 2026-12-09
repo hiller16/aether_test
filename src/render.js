@@ -400,6 +400,10 @@
   // ---- one frame ---------------------------------------------------------------
   function frame(r, cam, time, alpha, pdt) {
     const gpu = r.gpu, device = gpu.device, q = device.queue, d = gpu.draws;
+    const ts = gpu.ts;
+    // P01: read back what the query set produced a few frames ago before anything new is issued.
+    r.tsSlot = -1;
+    if (ts) { ts.frameNow++; if (ts.on > 0) ts.drain(gpu.perf); }
     refreshEntryDirs(r);
     fillParts(r, time);
     fillItems(r, time, alpha);
@@ -414,6 +418,15 @@
 
     d.frame = 0;
     const enc = device.createCommandEncoder();
+    // A resolve slot for this frame, or -1 when the ring is still full (P01 counts those frames).
+    // The opening stamp goes into the first pass that frame has (the shadow pass, or the depth
+    // prepass when shadows are off) and the closing one into the composite pass, so the measured
+    // span runs from the first thing the GPU does to the last.
+    let tsSlot = -1;
+    if (ts && ts.on > 0) {
+      tsSlot = ts.pick(ts.frameNow);
+      r.tsSlot = tsSlot;
+    }
 
     // The field advances first (3 compute passes, four dispatches) so every pass below reads
     // the values this frame produced, and never the buffer a dispatch is writing.
@@ -421,6 +434,7 @@
 
     if (r.shadowOn) {
       d.begin('shadow', enc.beginRenderPass(gpu.descShadow));
+      if (tsSlot >= 0) { d.inner.writeTimestamp(ts.set, 0); tsBegan = 1; }
       d.inner.setBindGroup(0, gpu.bgShadow);      // binding 2 must not be the live depth target
       d.inner.setIndexBuffer(gpu.indexBuf, 'uint16');
       d.inner.setPipeline(gpu.pipes.shadowParts);
@@ -437,6 +451,7 @@
     // Depth prepass (plan 8, pass 4): the island, the buildings and the items once more into the
     // single sampled depth texture the heat haze pass reads.
     d.begin('depthPre', enc.beginRenderPass(gpu.descDepthPre));
+    if (tsSlot >= 0 && tsBegan === 0) { d.inner.writeTimestamp(ts.set, 0); tsBegan = 1; }
     d.inner.setBindGroup(0, gpu.bgWrite);
     d.inner.setIndexBuffer(gpu.indexBuf, 'uint16');
     d.inner.setPipeline(gpu.pipes.depthRock);     // same displacement as in the colour pass
@@ -502,7 +517,20 @@
     d.inner.setBindGroup(0, r.hazeOn > 0 ? gpu.bgCompositeDist : gpu.bgComposite);
     d.inner.setPipeline(gpu.pipes.composite);
     d.draw(3);
+    // The measured span closes with the last pass of the frame and is resolved into the ring
+    // slot this frame claimed; ts.drain reads it back a few frames later (P01).
+    // The second stamp closes the span at the end of the last pass of the frame.
+    if (tsSlot >= 0 && tsBegan === 1) d.inner.writeTimestamp(ts.set, 1);
     d.end();
+    if (tsSlot >= 0) {
+      if (tsBegan === 1) {
+        // Both stamps go into the ring slot and one copy moves them to the buffer the CPU is
+        // allowed to map; ts.drain reads them back a few frames later (P01).
+        enc.resolveQuerySet(ts.set, 0, 2, ts.res[tsSlot], 0);
+        enc.copyBufferToBuffer(ts.res[tsSlot], 0, ts.buf[tsSlot], 0, 16);
+      } else ts.state[tsSlot] = 0;              // nothing written: hand the slot straight back
+    }
+
 
     device.queue.submit([enc.finish()]);
     d.close();

@@ -3956,11 +3956,112 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     };
   }
 
+  // ---- GPU frame times (acceptance P01) ----------------------------------------
+  // A timestamp query set hands out the only GPU side frame time a browser gives: two stamps, one
+  // at the top of the first pass of the frame and one at the end of the composite pass, whose
+  // difference is what the GPU spent on the frame.
+  // The resolve buffers form a ring and a slot is read
+  // back TS_AGE frames later, so nothing in the frame path ever waits for the GPU; a frame whose
+  // slot is still in flight is drawn without timestamps and counted in ts.skipped.
+  // A slot lives from the frame that claims it until its resolve has been mapped, read and
+  // unmapped, so the ring has to be wide enough to cover the map latency: sixteen frames of slack.
+  const TS_SLOTS = 16, TS_AGE = 3;
+  const PERF_CAP = 32768;                  // about two minutes of frames at 240 fps
+  // Chromium only allows writeTimestamp inside a render pass when the adapter carries this
+  // experimental feature (it arrives together with --enable-unsafe-webgpu).
+  const TS_INSIDE = 'chromium-experimental-timestamp-query-inside-passes';
+
+  function createTimestamps(gpu) {
+    const device = gpu.device;
+    if (!device.features || !device.features.has('timestamp-query') ||
+        !device.features.has(TS_INSIDE)) return null;
+    const ts = {
+      on: 1, set: device.createQuerySet({ type: 'timestamp', count: 2 }),
+      res: new Array(TS_SLOTS), buf: new Array(TS_SLOTS), state: new Uint8Array(TS_SLOTS),
+      frame: new Int32Array(TS_SLOTS), index: new Int32Array(TS_SLOTS),
+      w: 0, issued: 0, read: 0, skipped: 0, maps: 0, mapsFailed: 0,
+      last: 0, max: 0, frameNow: 0
+    };
+    // state: 0 = free, 1 = resolved and waiting, 2 = mapped and waiting to be read
+    for (let i = 0; i < TS_SLOTS; i++) {
+      const slot = i;
+      // Two buffers per slot: a resolve target may not be mappable at the same time (a MapRead
+      // buffer only allows CopyDst next to it), so the stamps are resolved here and copied over.
+      ts.res[i] = device.createBuffer({
+        size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
+      });
+      ts.buf[i] = device.createBuffer({
+        size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+      });
+      // One closure per slot, made at boot: mapAsync resolves between two frames, and the read
+      // itself happens at the top of the next one (ts.drain) instead of inside a callback.
+      ts['done' + i] = () => { ts.state[slot] = 2; };
+      ts['fail' + i] = () => { ts.mapsFailed++; ts.state[slot] = 0; };
+    }
+    ts.pick = function (frame) {
+      const s = this.w % TS_SLOTS;
+      this.w++;
+      if (this.state[s] !== 0) { this.skipped++; return -1; }
+      this.state[s] = 1; this.frame[s] = frame; this.index[s] = -1; this.issued++; return s;
+    };
+    ts.drain = function (perf) {
+      for (let s = 0; s < TS_SLOTS; s++) {
+        const st = this.state[s];
+        if (st === 0) continue;
+        if (st === 1) {
+          if (this.frameNow - this.frame[s] < TS_AGE) continue;
+          this.maps++;
+          this.buf[s].mapAsync(GPUMapMode.READ).then(this['done' + s], this['fail' + s]);
+          this.state[s] = 3;                        // mapping, do not touch it again
+          continue;
+        }
+        if (st !== 2) continue;
+        const r = new Uint32Array(this.buf[s].getMappedRange());
+        let lo = r[2] - r[0], hi = r[3] - r[1];
+        if (lo < 0) hi -= 1;                        // borrow across the 32 bit halves
+        const ms = (hi * 4294967296 + (lo >>> 0)) / 1e6;
+        this.buf[s].unmap();
+        this.state[s] = 0;
+        this.last = ms; this.read++;
+        if (ms > this.max) this.max = ms;
+        if (perf && this.index[s] >= 0) perf.gpu[this.index[s]] = ms;
+      }
+    };
+    return ts;
+  }
+
+  // The per frame ring tests/perf.js reads out: CPU time, the wall clock gap between two frames
+  // (P06) and the GPU time the timestamp read back filled in afterwards (-1 = no sample).
+  function createPerf() {
+    const p = {
+      cpu: new Float32Array(PERF_CAP), gpu: new Float32Array(PERF_CAP),
+      gap: new Float32Array(PERF_CAP), n: 0, cap: PERF_CAP, wrapped: 0
+    };
+    p.gpu.fill(-1);
+    p.push = function (cpuMs, gapMs) {
+      const i = this.n % PERF_CAP;
+      if (this.n >= PERF_CAP) this.wrapped = 1;
+      this.cpu[i] = cpuMs; this.gap[i] = gapMs; this.gpu[i] = -1; this.n++;
+      return i;
+    };
+    p.reset = function () { this.n = 0; this.wrapped = 0; this.gpu.fill(-1); };
+    return p;
+  }
+
   async function create(canvas) {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('no WebGPU adapter');
     const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
+    // P01: GPU frame times come from render pass timestamps. Both features are optional: a browser
+    // without them leaves gpu.ts null and the dashboard keeps saying "not measured". Chromium only
+    // exposes writeTimestamp inside a pass, and only when the adapter offers
+    // chromium-experimental-timestamp-query-inside-passes (--enable-unsafe-webgpu), which is what
+    // tests/perf.js launches the browser with; the acceptance groups run without it.
+    const features = [];
+    if (adapter.features && adapter.features.has('timestamp-query')) features.push('timestamp-query');
+    if (adapter.features && adapter.features.has(TS_INSIDE)) features.push(TS_INSIDE);
     const device = await adapter.requestDevice({
+      requiredFeatures: features,
       requiredLimits: {
         maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
         maxVertexAttributes: 8
@@ -3984,6 +4085,11 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   function init(gpu, assets) {
     const device = gpu.device, q = device.queue;
     gpu.simUpload = assets.simUpload;          // field.js reads and writes this one array
+    // Frame time measurement (P01/P02): the query set, the resolve ring and the per frame table.
+    // All of it is created here; the frame path only writes numbers into it.
+    gpu.ts = createTimestamps(gpu);
+    gpu.perf = createPerf();              // the per frame ring tests/perf.js reads out
+    gpu.perf = createPerf();
     const geomSize = assets.geom.byteLength;
     gpu.geomBuf = device.createBuffer({ size: geomSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     q.writeBuffer(gpu.geomBuf, 0, assets.geom);
@@ -4266,7 +4372,8 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   const GPU = {
     create: create, init: init, makeCounter: makeCounter,
     uploadMaterials: uploadMaterials, uploadScene: uploadScene,
-    W: W, H: H, SAMPLES: SAMPLES, SHADOW: SHADOW
+    W: W, H: H, SAMPLES: SAMPLES, SHADOW: SHADOW,
+    TS_SLOTS: TS_SLOTS, TS_AGE: TS_AGE, PERF_CAP: PERF_CAP
   };
   AF.GPU = GPU;
   if (typeof module !== 'undefined' && module.exports) module.exports = GPU;
@@ -5087,6 +5194,10 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // ---- one frame ---------------------------------------------------------------
   function frame(r, cam, time, alpha, pdt) {
     const gpu = r.gpu, device = gpu.device, q = device.queue, d = gpu.draws;
+    const ts = gpu.ts;
+    // P01: read back what the query set produced a few frames ago before anything new is issued.
+    r.tsSlot = -1;
+    if (ts) { ts.frameNow++; if (ts.on > 0) ts.drain(gpu.perf); }
     refreshEntryDirs(r);
     fillParts(r, time);
     fillItems(r, time, alpha);
@@ -5101,6 +5212,15 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
 
     d.frame = 0;
     const enc = device.createCommandEncoder();
+    // A resolve slot for this frame, or -1 when the ring is still full (P01 counts those frames).
+    // The opening stamp goes into the first pass that frame has (the shadow pass, or the depth
+    // prepass when shadows are off) and the closing one into the composite pass, so the measured
+    // span runs from the first thing the GPU does to the last.
+    let tsSlot = -1;
+    if (ts && ts.on > 0) {
+      tsSlot = ts.pick(ts.frameNow);
+      r.tsSlot = tsSlot;
+    }
 
     // The field advances first (3 compute passes, four dispatches) so every pass below reads
     // the values this frame produced, and never the buffer a dispatch is writing.
@@ -5108,6 +5228,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
 
     if (r.shadowOn) {
       d.begin('shadow', enc.beginRenderPass(gpu.descShadow));
+      if (tsSlot >= 0) { d.inner.writeTimestamp(ts.set, 0); tsBegan = 1; }
       d.inner.setBindGroup(0, gpu.bgShadow);      // binding 2 must not be the live depth target
       d.inner.setIndexBuffer(gpu.indexBuf, 'uint16');
       d.inner.setPipeline(gpu.pipes.shadowParts);
@@ -5124,6 +5245,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     // Depth prepass (plan 8, pass 4): the island, the buildings and the items once more into the
     // single sampled depth texture the heat haze pass reads.
     d.begin('depthPre', enc.beginRenderPass(gpu.descDepthPre));
+    if (tsSlot >= 0 && tsBegan === 0) { d.inner.writeTimestamp(ts.set, 0); tsBegan = 1; }
     d.inner.setBindGroup(0, gpu.bgWrite);
     d.inner.setIndexBuffer(gpu.indexBuf, 'uint16');
     d.inner.setPipeline(gpu.pipes.depthRock);     // same displacement as in the colour pass
@@ -5189,7 +5311,20 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     d.inner.setBindGroup(0, r.hazeOn > 0 ? gpu.bgCompositeDist : gpu.bgComposite);
     d.inner.setPipeline(gpu.pipes.composite);
     d.draw(3);
+    // The measured span closes with the last pass of the frame and is resolved into the ring
+    // slot this frame claimed; ts.drain reads it back a few frames later (P01).
+    // The second stamp closes the span at the end of the last pass of the frame.
+    if (tsSlot >= 0 && tsBegan === 1) d.inner.writeTimestamp(ts.set, 1);
     d.end();
+    if (tsSlot >= 0) {
+      if (tsBegan === 1) {
+        // Both stamps go into the ring slot and one copy moves them to the buffer the CPU is
+        // allowed to map; ts.drain reads them back a few frames later (P01).
+        enc.resolveQuerySet(ts.set, 0, 2, ts.res[tsSlot], 0);
+        enc.copyBufferToBuffer(ts.res[tsSlot], 0, ts.buf[tsSlot], 0, 16);
+      } else ts.state[tsSlot] = 0;              // nothing written: hand the slot straight back
+    }
+
 
     device.queue.submit([enc.finish()]);
     d.close();
@@ -5445,6 +5580,9 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       (c.fps || 0).toFixed(0) + ' fps');
     setText('dash.items', hud.rate.toFixed(1) + ' /min');
     setText('dash.cpu', c.cpuP50.toFixed(2) + ' / ' + c.cpuP95.toFixed(2) + ' ms');
+    // The GPU row shows the last frame time the timestamp query handed back (P01). An adapter
+    // without the feature, or a frame whose read back was still in flight, keeps the row grey.
+    hud.gpuMs = c.gpuMs || 0;
     setText('dash.gpu', hud.gpuMs > 0 ? hud.gpuMs.toFixed(2) + ' ms' : 'not measured');
     setText('dash.draw', c.draws + ' / ' + LV.DRAWS);
     setText('dash.inst', '' + c.instances);
@@ -5965,6 +6103,16 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       return { active: p.active, max: p.max, drawn: ren.nParticles, rate: p.rate,
         spawned: p.spawned, dropped: p.dropped, free: p.freeTop, on: ren.particleOn };
     },
+    // P01: the timestamp ledger. issued is how many frames asked for a query, read how many came
+    // back, skipped how many frames had to be drawn without one because the ring was still full.
+    timestamps: function () {
+      const t = gpu && gpu.ts;
+      if (!t) return null;
+      return { on: t.on, issued: t.issued, read: t.read, skipped: t.skipped, maps: t.maps,
+        failed: t.mapsFailed, last: t.last, max: t.max };
+    },
+    // P08: the world clock and the ticks a long frame cost it.
+    clock: function () { return { tick: sim ? sim.tick : 0, dropped: tickDrop }; },
     // The island shell in the geometry buffer: how wide it is, how much of it is in use and a
     // fingerprint of its contents, so a test can prove a level load replaced it (S06/S07).
     island: function () {
@@ -6064,6 +6212,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   const ghostXYZ = new Int32Array(3);   // placement cell of the ghost, for the paste anchor
   let bpAnchor = -1;                    // first corner of a selection, -1 while marking
   let acc = 0, last = 0, gameT = 0, hudAt = 0, fpsAt = 0, framesMark = 0, fps = 0;
+  let tickDrop = 0;                   // ticks the world could not run because one frame was long
   const HUD_PERIOD = 250;              // the interface clock: 4 Hz (acceptance Z05)
   // Hold Z runs the world backwards (plan 9.1). REWIND_RATE is in game ticks per real tick, so 9
   // means a little over nine times realtime: the acceptance gate is 8x and the measurement of a
@@ -6218,34 +6367,76 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     G.rebuildTopology(s);
   }
 
-  // ---- pressure scene (?scene=pressure, spec section 3) -------------------------
-  // One serpentine of 27 rows snakes across the island and 54 miners pour onto it from the two
-  // free edges, while a single furnace at the end is the bottleneck. Inflow is ten times the sink,
-  // so every belt packs to the 0.25 m minimum gap and the frame ends up carrying over 2000 items.
+  // ---- pressure scene (?scene=pressure, spec section 3, acceptance P07) ---------
+  // Item, machine and fluid load at once, so a measured frame carries all of them:
+  //   serpentine  27 rows of 27 belts, a miner on each free end and one furnace at the tail.
+  //               Inflow is ten times the sink, so every belt packs to the 0.25 m minimum gap
+  //               and the frame carries over 2000 items (2450 measured at HEAD of M5).
+  //   bank        four rows of seven self fed [miner, belt, furnace, forge] units south of it,
+  //               plus a column of forges on the east side. The bank is what P07's machine
+  //               count asks for; a unit makes 1 ore per 27 ticks against 3 ore per 60 for its
+  //               furnace, so it idles between cycles, which is exactly the on/off heat pattern
+  //               the heat model costs per tick.
+  //   pipe rack   the leftover columns at ground level and a deck one level above the bank and
+  //               the east column, fed by pumps standing on tagged cells. A pipe stack links the
+  //               two tiers through the vertical neighbour, so the solver carries pressure the
+  //               length of the island instead of around one corner.
   function buildPressure(sim) {
     const s = sim.s, G = AF.GRID;
     const at = (x, y, z) => x + L.GRID_X * (y + L.GRID_Y * z);
     const put = (x, y, z, kind, r) => { s.cellKind[at(x, y, z)] = kind | ((r || 0) << 4); };
-    G.flatten(s, 1, 0, 30, 30, 3);
+    const tag = (x, y, t) => { s.terrainTag[y * L.GRID_X + x] = t; };
+    G.flatten(s, 0, 0, 32, 32, 3);
     for (let i = 0; i < 27; i++) {
       const y = 1 + i, westEnd = (i & 1) === 1;
       for (let x = 2; x <= 28; x++) put(x, y, 3, K.BELT, westEnd ? 2 : 0);
       put(westEnd ? 2 : 28, y, 3, K.BELT, 1);          // the turn that feeds the next row
-      s.terrainTag[y * L.GRID_X + (westEnd ? 29 : 1)] = TAG.VEIN;
+      tag(westEnd ? 29 : 1, y, TAG.VEIN);
       put(westEnd ? 29 : 1, y, 3, K.MINE, westEnd ? 2 : 0);
     }
     put(28, 28, 3, K.FURNACE, 0);
     put(29, 28, 3, K.PORTAL, 0);
-    // Fluids stay busy as well: one water run cools the bottleneck furnace, one water and one
-    // aether run end in a closed cell so the solver has to hold pressure in a full network.
-    const tag = (x, y, t) => { s.terrainTag[y * L.GRID_X + x] = t; };
-    tag(25, 29, TAG.SPRING); put(25, 29, 3, K.PUMP, 0);
-    for (let x = 26; x <= 27; x++) put(x, 29, 3, K.PIPE, 0);
-    put(28, 29, 3, K.PIPE, 3);                     // turns south into the furnace
-    tag(1, 0, TAG.SPRING); put(1, 0, 3, K.PUMP, 0);
-    for (let x = 2; x <= 14; x++) put(x, 0, 3, K.PIPE, 0);
-    tag(16, 30, TAG.GEYSER); put(16, 30, 3, K.PUMP, 0);
-    for (let x = 17; x <= 24; x++) put(x, 30, 3, K.PIPE, 0);
+    // The bank: rows 28..31, seven units of four cells each (x = 0..27). The forge of every
+    // unit sits one cell under the rack, so it draws the fluid the pumps up there push.
+    for (let r = 0; r < 4; r++) {
+      const y = 28 + r;
+      for (let u = 0; u < 7; u++) {
+        const x = u * 4;
+        tag(x, y, TAG.VEIN);
+        put(x, y, 3, K.MINE, 0); put(x + 1, y, 3, K.BELT, 0);
+        put(x + 2, y, 3, K.FURNACE, 0); put(x + 3, y, 3, K.FORGE, 0);
+      }
+    }
+    for (let y = 1; y <= 27; y++) put(30, y, 3, K.FORGE, 0);
+    // Ground pipes: the two columns and the two rows the serpentine and the bank left free, each
+    // with a pump on a tagged cell at its head.
+    for (let y = 1; y <= 27; y++) {
+      put(0, y, 3, K.PIPE, 1);
+      put(31, y, 3, K.PIPE, 3);
+      if ((y & 1) === 0) put(29, y, 3, K.PIPE, 0);
+    }
+    for (let x = 1; x <= 27; x++) put(x, 0, 3, K.PIPE, 0);
+    tag(0, 0, TAG.GEYSER); put(0, 0, 3, K.PUMP, 0);
+    tag(28, 0, TAG.SPRING); put(28, 0, 3, K.PUMP, 0);
+    // One short run cools the bottleneck furnace from the side (the network R04 counts).
+    tag(26, 29, TAG.SPRING); put(26, 29, 3, K.PUMP, 0);
+    put(27, 29, 3, K.PIPE, 0); put(28, 29, 3, K.PIPE, 3);
+    // The rack: one level above the bank and above the two free columns, joined to the pumps by
+    // the pipe directly over each of them. Two holes keep it from shorting out the world: over
+    // (28,28) it would hand the bottleneck furnace the big network, and over the spring run in
+    // row 29 it would merge the two sources into one - R04 wants at least two networks.
+    for (let y = 28; y <= 31; y++) for (let x = 0; x <= 31; x++) {
+      if (y === 29 && x >= 26) continue;
+      if (y === 28 && x === 28) continue;
+      put(x, y, 4, K.PIPE, 0);
+    }
+    for (let y = 1; y <= 27; y++) {
+      put(29, y, 4, K.PIPE, 0); put(30, y, 4, K.PIPE, 0); put(31, y, 4, K.PIPE, 0);
+    }
+    for (let x = 0; x <= 31; x++) put(x, 0, 4, K.PIPE, 0);
+    // A second forge row stands in the middle of the north end of the rack: P07 wants 140
+    // machines, and these take the aether the pumps push without needing anything else.
+    for (let x = 1; x <= 28; x++) put(x, 31, 4, K.FORGE, 0);
     G.rebuildTopology(s);
   }
 
@@ -6449,7 +6640,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // The object the HUD reads. Filled in place so the 4 Hz update allocates nothing either; the
   // only allocation left in the interface is the statistics object of a finished level.
   const hudCtx = {
-    sim: null, scene: '', fps: 0, cpuP50: 0, cpuP95: 0, draws: 0, instances: 0,
+    sim: null, scene: '', fps: 0, cpuP50: 0, cpuP95: 0, gpuMs: 0, draws: 0, instances: 0,
     reason: 0, reasons: REASONS, names: NAMES, rot: 0, shift: false, bp: '', cell: '',
     stats: null, hint: 'Enter next level'
   };
@@ -6464,6 +6655,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     hudCtx.fps = fps;
     hudCtx.cpuP50 = percentile(0.50);
     hudCtx.cpuP95 = api.cpuP95;
+    hudCtx.gpuMs = gpu && gpu.ts ? gpu.ts.last : 0;
     hudCtx.draws = ren.drawsLast;
     hudCtx.instances = ren.nParts + ren.nItems + ren.nClouds + ren.islandCount;
     hudCtx.reason = reason;
@@ -6491,10 +6683,14 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // ---- frame -------------------------------------------------------------------
   function frame(now) {
     const t0 = performance.now();
-    let dt = (now - last) * 0.001;
+    const rawMs = last ? now - last : 0;      // the wall clock gap this frame is judged on (P06)
+    let dt = rawMs * 0.001;
     last = now;
     if (!(dt > 0)) dt = 0.001;
     if (dt > 0.25) dt = 0.25;
+    // A frame longer than a quarter second costs the world real game time: the accumulator is
+    // clamped, so those ticks are never run. P08 counts them instead of hiding them in fps.
+    if (dt === 0.25 && !api.freeze && !rewindHeld) tickDrop += (rawMs - 250) * 0.001 * L.TPS;
     acc += dt;
     // The particle clock: the same span the game clock advanced, so a frozen or rewinding world
     // holds its smoke in place instead of animating on top of a still picture (R13, R15).
@@ -6549,6 +6745,13 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     api.items = AF.SIM.countItems(sim);
     const cost = performance.now() - t0;
     api.cpuMs = cost;
+    // P01/P02/P06: one row of the measurement ring - the CPU span of this frame and the wall clock
+    // gap to the previous one. The GPU column is filled a few frames later by the timestamp read
+    // back (ts.index points at this row), which is why nothing here ever waits for the GPU.
+    if (gpu && gpu.perf) {
+      const perfIdx = gpu.perf.push(cost, rawMs);
+      if (ren.tsSlot >= 0 && gpu.ts) gpu.ts.index[ren.tsSlot] = perfIdx;
+    }
     ring[ringAt] = cost;
     ringAt = (ringAt + 1) % RING;
     if (ringFill < RING) ringFill++;
@@ -6595,6 +6798,10 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       const assets = AF.RENDER.makeAssets(sim);
       AF.GPU.init(gpu, assets);
       ren = AF.RENDER.attach(gpu, sim, assets);
+      // GPU timestamps cost a resolve and a map every few frames, so the measurement runs only
+      // when the address bar asks for it (?ts=1, tests/perf.js); every other group then keeps
+      // the production path untouched, which is exactly what G04 counts.
+      if (gpu.ts) gpu.ts.on = query.indexOf('ts=1') >= 0 ? 1 : 0;
       ren.ghostOn = 1;
       // The particle pool (R15) is allocated once here, next to every other boot time buffer.
       ren.pt = AF.PARTICLE.create();
@@ -6610,7 +6817,9 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       cam.sDist = cam.dist;
       // warm the world up so the first rendered frame is already a running factory; a level starts
       // at tick 0 because its own script is what builds it
-      const warm = scene === 'pressure' ? 2400 : (scene === 'showcase' ? 600 : 0);
+      // The pressure world has to show a jammed factory the moment it opens: with the tail
+      // furnace eating 3 ore a minute, over 2000 items (P07) need two minutes of inflow.
+      const warm = scene === 'pressure' ? 3300 : (scene === 'showcase' ? 600 : 0);
       for (let i = 0; i < warm; i++) AF.SIM.step(sim);
       bindInput();
       // The interface exists once the world does: every node it will ever own is made here.

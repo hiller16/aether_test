@@ -124,11 +124,112 @@
     };
   }
 
+  // ---- GPU frame times (acceptance P01) ----------------------------------------
+  // A timestamp query set hands out the only GPU side frame time a browser gives: two stamps, one
+  // at the top of the first pass of the frame and one at the end of the composite pass, whose
+  // difference is what the GPU spent on the frame.
+  // The resolve buffers form a ring and a slot is read
+  // back TS_AGE frames later, so nothing in the frame path ever waits for the GPU; a frame whose
+  // slot is still in flight is drawn without timestamps and counted in ts.skipped.
+  // A slot lives from the frame that claims it until its resolve has been mapped, read and
+  // unmapped, so the ring has to be wide enough to cover the map latency: sixteen frames of slack.
+  const TS_SLOTS = 16, TS_AGE = 3;
+  const PERF_CAP = 32768;                  // about two minutes of frames at 240 fps
+  // Chromium only allows writeTimestamp inside a render pass when the adapter carries this
+  // experimental feature (it arrives together with --enable-unsafe-webgpu).
+  const TS_INSIDE = 'chromium-experimental-timestamp-query-inside-passes';
+
+  function createTimestamps(gpu) {
+    const device = gpu.device;
+    if (!device.features || !device.features.has('timestamp-query') ||
+        !device.features.has(TS_INSIDE)) return null;
+    const ts = {
+      on: 1, set: device.createQuerySet({ type: 'timestamp', count: 2 }),
+      res: new Array(TS_SLOTS), buf: new Array(TS_SLOTS), state: new Uint8Array(TS_SLOTS),
+      frame: new Int32Array(TS_SLOTS), index: new Int32Array(TS_SLOTS),
+      w: 0, issued: 0, read: 0, skipped: 0, maps: 0, mapsFailed: 0,
+      last: 0, max: 0, frameNow: 0
+    };
+    // state: 0 = free, 1 = resolved and waiting, 2 = mapped and waiting to be read
+    for (let i = 0; i < TS_SLOTS; i++) {
+      const slot = i;
+      // Two buffers per slot: a resolve target may not be mappable at the same time (a MapRead
+      // buffer only allows CopyDst next to it), so the stamps are resolved here and copied over.
+      ts.res[i] = device.createBuffer({
+        size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
+      });
+      ts.buf[i] = device.createBuffer({
+        size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+      });
+      // One closure per slot, made at boot: mapAsync resolves between two frames, and the read
+      // itself happens at the top of the next one (ts.drain) instead of inside a callback.
+      ts['done' + i] = () => { ts.state[slot] = 2; };
+      ts['fail' + i] = () => { ts.mapsFailed++; ts.state[slot] = 0; };
+    }
+    ts.pick = function (frame) {
+      const s = this.w % TS_SLOTS;
+      this.w++;
+      if (this.state[s] !== 0) { this.skipped++; return -1; }
+      this.state[s] = 1; this.frame[s] = frame; this.index[s] = -1; this.issued++; return s;
+    };
+    ts.drain = function (perf) {
+      for (let s = 0; s < TS_SLOTS; s++) {
+        const st = this.state[s];
+        if (st === 0) continue;
+        if (st === 1) {
+          if (this.frameNow - this.frame[s] < TS_AGE) continue;
+          this.maps++;
+          this.buf[s].mapAsync(GPUMapMode.READ).then(this['done' + s], this['fail' + s]);
+          this.state[s] = 3;                        // mapping, do not touch it again
+          continue;
+        }
+        if (st !== 2) continue;
+        const r = new Uint32Array(this.buf[s].getMappedRange());
+        let lo = r[2] - r[0], hi = r[3] - r[1];
+        if (lo < 0) hi -= 1;                        // borrow across the 32 bit halves
+        const ms = (hi * 4294967296 + (lo >>> 0)) / 1e6;
+        this.buf[s].unmap();
+        this.state[s] = 0;
+        this.last = ms; this.read++;
+        if (ms > this.max) this.max = ms;
+        if (perf && this.index[s] >= 0) perf.gpu[this.index[s]] = ms;
+      }
+    };
+    return ts;
+  }
+
+  // The per frame ring tests/perf.js reads out: CPU time, the wall clock gap between two frames
+  // (P06) and the GPU time the timestamp read back filled in afterwards (-1 = no sample).
+  function createPerf() {
+    const p = {
+      cpu: new Float32Array(PERF_CAP), gpu: new Float32Array(PERF_CAP),
+      gap: new Float32Array(PERF_CAP), n: 0, cap: PERF_CAP, wrapped: 0
+    };
+    p.gpu.fill(-1);
+    p.push = function (cpuMs, gapMs) {
+      const i = this.n % PERF_CAP;
+      if (this.n >= PERF_CAP) this.wrapped = 1;
+      this.cpu[i] = cpuMs; this.gap[i] = gapMs; this.gpu[i] = -1; this.n++;
+      return i;
+    };
+    p.reset = function () { this.n = 0; this.wrapped = 0; this.gpu.fill(-1); };
+    return p;
+  }
+
   async function create(canvas) {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('no WebGPU adapter');
     const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
+    // P01: GPU frame times come from render pass timestamps. Both features are optional: a browser
+    // without them leaves gpu.ts null and the dashboard keeps saying "not measured". Chromium only
+    // exposes writeTimestamp inside a pass, and only when the adapter offers
+    // chromium-experimental-timestamp-query-inside-passes (--enable-unsafe-webgpu), which is what
+    // tests/perf.js launches the browser with; the acceptance groups run without it.
+    const features = [];
+    if (adapter.features && adapter.features.has('timestamp-query')) features.push('timestamp-query');
+    if (adapter.features && adapter.features.has(TS_INSIDE)) features.push(TS_INSIDE);
     const device = await adapter.requestDevice({
+      requiredFeatures: features,
       requiredLimits: {
         maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
         maxVertexAttributes: 8
@@ -152,6 +253,11 @@
   function init(gpu, assets) {
     const device = gpu.device, q = device.queue;
     gpu.simUpload = assets.simUpload;          // field.js reads and writes this one array
+    // Frame time measurement (P01/P02): the query set, the resolve ring and the per frame table.
+    // All of it is created here; the frame path only writes numbers into it.
+    gpu.ts = createTimestamps(gpu);
+    gpu.perf = createPerf();              // the per frame ring tests/perf.js reads out
+    gpu.perf = createPerf();
     const geomSize = assets.geom.byteLength;
     gpu.geomBuf = device.createBuffer({ size: geomSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     q.writeBuffer(gpu.geomBuf, 0, assets.geom);
@@ -434,7 +540,8 @@
   const GPU = {
     create: create, init: init, makeCounter: makeCounter,
     uploadMaterials: uploadMaterials, uploadScene: uploadScene,
-    W: W, H: H, SAMPLES: SAMPLES, SHADOW: SHADOW
+    W: W, H: H, SAMPLES: SAMPLES, SHADOW: SHADOW,
+    TS_SLOTS: TS_SLOTS, TS_AGE: TS_AGE, PERF_CAP: PERF_CAP
   };
   AF.GPU = GPU;
   if (typeof module !== 'undefined' && module.exports) module.exports = GPU;
