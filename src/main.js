@@ -21,7 +21,24 @@
     version: AF.VERSION, gpu: 'pending', adapter: '', frames: 0, draws: 0, scene: 'showcase',
     layoutTotalBytes: L.total, tick: 0, items: 0, cpuMs: 0, cpuP95: 0, error: '',
     freeze: 0,                       // test hook: stop the simulation and the clock (R13)
+    rewinding: 0,                    // 1 while the world is being run backwards (W07/W09)
     stateHash: function () { return sim ? AF.SIM.stateHash(sim) : 0; },
+    // Test hooks: the journal length (W01/W09) and a build issued without a mouse (W09). A build
+    // during a rewind is ignored, so the journal is the thing to look at.
+    journal: function () { return sim ? AF.SIM.journalLength(sim) : 0; },
+    buildAt: function (cell, kind, r) {
+      if (rewinding) return 0;
+      return AF.SIM.pushCommand(sim, AF.SIM.CMD.BUILD, cell, (((r | 0) & 3) << 4) | (kind & 15));
+    },
+    // Hold or release the rewind without a key event (W07/W09 drive the same code path as Z).
+    rewindHold: function (on) {
+      on = on ? 1 : 0;
+      if (on && !rewindHeld) rewindTicks = 0;
+      rewindHeld = on;
+      return rewinding;
+    },
+    rewindFloor: function () { return sim ? AF.SIM.rewindFloor(sim) : 0; },
+
     // Test hooks: world to canvas pixels and canvas NDC to a build cell. Both allocate a
     // string, which is fine because the frame path never calls them.
     project: function (x, y, z) {
@@ -46,6 +63,12 @@
   const mouse = { nx: 0, ny: 0, has: false, drag: 0, lx: 0, ly: 0 };
   let slot = 0, rot = 0, reason = 0, shiftKey = false;
   let acc = 0, last = 0, gameT = 0, hudAt = 0, fpsAt = 0, framesMark = 0, fps = 0;
+  // Hold Z runs the world backwards (plan 9.1). REWIND_RATE is in game ticks per real tick, so 9
+  // means a little over nine times realtime: the acceptance gate is 8x and the measurement of a
+  // two second hold carries up to one frame of phase error, so the design speed sits above it. A
+  // frame longer than ~22 ms drops to half, because a rewind replay costs more than a step (plan 16).
+  const REWIND_RATE = 9, REWIND_SLOW = 1 / 45;
+  let rewindHeld = 0, rewinding = 0, rAcc = 0, rewindTicks = 0;
   // frame time ring, kept in a preallocated pair of arrays so the statistics allocate nothing
   const RING = 256, ring = new Float32Array(RING), sorted = new Float32Array(RING);
   let ringAt = 0, ringFill = 0;
@@ -167,11 +190,14 @@
     AF.RENDER.setGhostTint(ren, reason === 0);
   }
 
+  // A world change is always a journal entry, never an immediate mutation: the click lands at the
+  // next tick (33 ms), applyCommand checks canBuild again, and the journal is what a rewind and a
+  // replay both walk (plan 9.1). While the world runs backwards nothing is recorded (W09).
   function act() {
     const c = ren.ghostCell;
-    if (c < 0) return;
-    if (shiftKey) { AF.SIM.remove(sim, c); return; }
-    if (reason === 0) AF.SIM.build(sim, c, PALETTE[slot], rot);
+    if (c < 0 || rewinding) return;
+    if (shiftKey) AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, c, 0);
+    else if (reason === 0) AF.SIM.pushCommand(sim, AF.SIM.CMD.BUILD, c, (rot << 4) | PALETTE[slot]);
   }
 
   // ---- input -------------------------------------------------------------------
@@ -206,7 +232,10 @@
       else if (code === 'KeyE') slot = (slot + 1) % PALETTE.length;
       else if (code === 'KeyQ') slot = (slot + PALETTE.length - 1) % PALETTE.length;
       else if (code === 'KeyV') ren.shadowOn = ren.shadowOn ? 0 : 1;
-      else if (code === 'KeyX') { updateGhost(); if (ren.ghostCell >= 0) AF.SIM.remove(sim, ren.ghostCell); }
+      else if (code === 'KeyX') {
+        updateGhost();
+        if (ren.ghostCell >= 0 && !rewinding) AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, ren.ghostCell, 0);
+      } else if (code === 'KeyZ') { if (!rewindHeld) rewindTicks = 0; rewindHeld = 1; }
       else if (code.indexOf('Digit') === 0) {
         const n = Number(code.charAt(5));
         if (n >= 1 && n <= 9) slot = n - 1;
@@ -215,7 +244,10 @@
       } else return;
       ev.preventDefault();
     });
-    window.addEventListener('keyup', (ev) => { shiftKey = ev.shiftKey; });
+    window.addEventListener('keyup', (ev) => {
+      shiftKey = ev.shiftKey;
+      if (ev.code === 'KeyZ') rewindHeld = 0;
+    });
   }
 
   // ---- hud ---------------------------------------------------------------------
@@ -251,11 +283,13 @@
       ' ms   draw ' + ren.drawsLast + '\n' +
       'tick ' + sim.tick + ' (' + (sim.tick / L.TPS).toFixed(1) + ' s)   items ' + api.items +
       '   machines ' + sim.s.listCount[2] + '   nets ' + sim.s.netCount[0] +
-      '   passes ' + sim.passesLast + '\n' +
+      '   passes ' + sim.passesLast +
+      (rewinding ? '   REWIND -' + (rewindTicks / L.TPS).toFixed(1) + ' s of ' +
+        ((sim.tick - AF.SIM.rewindFloor(sim)) / L.TPS).toFixed(0) : '') + '\n' +
       (shiftKey ? 'shift-click removes' : NAMES[slot] + '  rot ' + rot) +
       '   -> ' + REASONS[reason] + cellText() + '\n' +
       'right drag orbit   middle drag pan   wheel zoom   1-9 / Q E select   R rotate   ' +
-      'shift-click remove   X remove   V shadows');
+      'shift-click remove   X remove   V shadows   Z rewind');
     hudAt = now;
   }
 
@@ -269,7 +303,29 @@
     acc += dt;
     if (api.freeze) {
       acc = 0;                         // frozen frame: same sim state, same clock, pixel stable
+    } else if (rewindHeld) {
+      // Hold Z (plan 9.1): run the world backwards at REWIND_RATE realtime until the 30 s window
+      // runs out. Nothing steps forward, so the clock, the journal and the game time all stand
+      // still; the field and the interpolation base are refreshed once per frame instead.
+      rewinding = 1;
+      rAcc += (dt > REWIND_SLOW ? REWIND_RATE * 0.5 : REWIND_RATE) * dt * L.TPS;
+      let back = rAcc | 0;
+      if (back > 32) back = 32;        // one frame never replays more than a keyframe window
+      if (back > 0) {
+        rAcc -= back;
+        const floor = AF.SIM.rewindFloor(sim);
+        const target = sim.tick - back > floor ? sim.tick - back : floor;
+        if (target < sim.tick) {
+          const from = sim.tick;
+          AF.SIM.rewindTo(sim, target);
+          rewindTicks += from - sim.tick;      // how far this hold has pulled the world back
+          AF.RENDER.snapshotPrev(ren);
+          AF.FIELD.upload(gpu.field, sim.s);
+        }
+      }
+      acc = 0;
     } else {
+      if (rewinding) { rewinding = 0; rAcc = 0; acc = 0; }   // released: carry nothing over
       while (acc >= DT) {
         AF.RENDER.snapshotPrev(ren);
         AF.SIM.step(sim);
@@ -283,6 +339,7 @@
     AF.RENDER.frame(ren, cam, gameT, acc / DT);
 
     api.frames++;
+    api.rewinding = rewinding;
     api.tick = sim.tick;
     api.draws = ren.drawsLast;
     api.items = AF.SIM.countItems(sim);

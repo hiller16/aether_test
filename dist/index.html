@@ -1518,7 +1518,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     const sim = {
       s: s, seed: seed | 0, tick: 0, rng: (seed | 0) || 1,
       passesLast: 0, passesMax: 0, solverGapMax: 0, solverGapLast: 0,
-      kfHead: -1, kfCount: 0, cmdWrite: 0, cmdFirst: 0,
+      kfHead: -1, kfCount: 0, cmdWrite: 0, cmdFirst: 0, cmdTail: 0, forked: 0,
       views: [], kfViews: [],
       hash: 0, reactorCell: -1, portalCell: -1, rebuilds: 0, ticksDone: 0
     };
@@ -1530,19 +1530,28 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     buildSlotViews(sim);
     G.rebuildTopology(s);
     sim.hash = stateHash(sim);
+    saveKeyframe(sim);                         // tick 0: the earliest state a rewind can reach
     return sim;
   }
 
   // ------------------------------------------------------------ commands ------
   function journalRoom(sim) { return sim.cmdWrite < L.CMD_JOURNAL; }
 
+  // A command issued after a rewind forks the timeline: whatever was recorded further ahead is
+  // discarded first (plan 9.1, no branch history), so the journal stays sorted by tick and the
+  // drain loop can never get stuck behind an entry from the future it threw away.
   function pushCommand(sim, type, cell, arg) {
     if (!journalRoom(sim)) return 0;
+    if (sim.forked) { sim.cmdWrite = sim.cmdFirst; sim.cmdTail = sim.cmdFirst; sim.forked = 0; }
     const i = sim.cmdWrite++;
+    if (sim.cmdWrite > sim.cmdTail) sim.cmdTail = sim.cmdWrite;
     sim.s.cmdType[i] = type; sim.s.cmdArg0[i] = cell; sim.s.cmdArg1[i] = arg;
     sim.s.cmdTick[i] = sim.tick + 1;
     return 1;
   }
+
+  // Commands recorded so far, applied or not (W01 compares this with what the player did).
+  function journalLength(sim) { return sim.cmdWrite; }
 
   // Commands are applied by their journal tick, so live play and a replay apply exactly the
   // same sequence. Returns the number of commands applied.
@@ -2115,6 +2124,74 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     return sim.tick - startTick;
   }
 
+  // ---- rewind (plan 9.1) -------------------------------------------------------
+  // Unlike replayTo this keeps every journal entry: rewinding must be able to walk forward
+  // again and meet the same commands at the same ticks (W04). The future entries are dropped
+  // only when a new command is issued after the rewind, which is the fork (W13).
+  // Returns the number of ticks replayed, or -1 when no keyframe reaches the target.
+  function rewindTo(sim, target) {
+    const slot = findKeyframe(sim, target);
+    if (slot < 0) return -1;
+    const startTick = sim.kfViews[slot].meta[0];
+    if (target > startTick + L.KF_INTERVAL) return -1;   // never replay more than one window
+    loadKeyframe(sim, slot);
+    sim.cmdWrite = sim.cmdTail;
+    sim.forked = 1;
+    while (sim.tick < target) stepRaw(sim);
+    return sim.tick - startTick;
+  }
+
+  // The tick a rewind may not pass: the rewind window, but never older than the oldest
+  // keyframe still in the ring (KF_DEPTH x KF_INTERVAL = 960 > REWIND_TICKS = 900).
+  function rewindFloor(sim) {
+    let oldest = sim.tick;
+    for (let i = 0; i < sim.kfCount; i++) {
+      const slot = (sim.kfHead - i + L.KF_DEPTH) % L.KF_DEPTH;
+      const t = sim.kfViews[slot].meta[0];
+      if (t < oldest) oldest = t;
+    }
+    const back = sim.tick - L.REWIND_TICKS;
+    return back > oldest ? back : oldest;
+  }
+
+  // Drop the newest command and put the world back to the tick just before it (W01). Repeating
+  // it until the journal is empty walks all the way back to tick 0, because undoing the first
+  // command of a timeline returns the moment the world was created.
+  function undoLast(sim) {
+    if (sim.cmdWrite <= 0) return 0;
+    const i = sim.cmdWrite - 1;
+    const t = i > 0 ? sim.s.cmdTick[i] - 1 : 0;
+    sim.cmdWrite = i;
+    sim.cmdTail = i;
+    return rewindTo(sim, t) >= 0 ? 1 : 0;
+  }
+
+  // ---- scripted runs (cross environment determinism, W03) ----------------------
+  // Data driven so Node and the page execute the same table instead of two hand written
+  // scripts. Each op is [tick, what, x, y, z, arg, arg2]; terrain ops happen before the tick,
+  // a BUILD/REMOVE becomes a journal entry with the same tick, exactly like a click would.
+  const OP = { FLATTEN: 1, TAG: 2, BUILD: 3, REMOVE: 4 };
+
+  function runOps(seed, ops, ticks) {
+    const sim = create(seed);
+    for (let t = 1; t <= ticks; t++) {
+      let terrain = 0;
+      for (let i = 0; i < ops.length; i++) {
+        const o = ops[i];
+        if (o[0] !== t) continue;
+        const what = o[1], x = o[2], y = o[3], z = o[4], arg = o[5], arg2 = o[6];
+        if (what === OP.FLATTEN) { G.flatten(sim.s, x, y, arg, arg2, z); terrain = 1; }
+        else if (what === OP.TAG) { sim.s.terrainTag[y * L.GRID_X + x] = arg; terrain = 1; }
+        else if (what === OP.BUILD) pushCommand(sim, CMD.BUILD, D.cellOf(x, y, z), (arg2 << 4) | arg);
+        else if (what === OP.REMOVE) pushCommand(sim, CMD.REMOVE, D.cellOf(x, y, z), 0);
+      }
+      if (terrain) G.rebuildTopology(sim.s);
+      step(sim);
+    }
+    sim.hash = stateHash(sim);
+    return sim;
+  }
+
   // --------------------------------------------------------------- hashing -----
   // FNV-1a over every state byte, then the tick and the rng: the whole game state.
   function stateHash(sim) {
@@ -2148,14 +2225,16 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   }
 
   AF.SIM = {
-    CMD: CMD, FLAG: FLAG, LIFT_PERIOD: LIFT_PERIOD, PIPE_FULL: PIPE_FULL,
+    CMD: CMD, FLAG: FLAG, OP: OP, LIFT_PERIOD: LIFT_PERIOD, PIPE_FULL: PIPE_FULL,
     create: create, step: step, stepRaw: stepRaw, build: build, remove: remove,
     pushCommand: pushCommand, drainCommands: drainCommands, applyCommand: applyCommand,
     advanceItems: advanceItems, solveFluid: solveFluid, runMachines: runMachines,
     updateHeat: updateHeat, stateHash: stateHash, countItems: countItems,
     saveKeyframe: saveKeyframe, loadKeyframe: loadKeyframe, replayTo: replayTo,
     findKeyframe: findKeyframe, pushRear: pushRear, speedT: speedT, frontDist: frontDist,
-    buildSlotViews: buildSlotViews, mergerTurn: mergerTurn
+    buildSlotViews: buildSlotViews, mergerTurn: mergerTurn,
+    rewindTo: rewindTo, rewindFloor: rewindFloor, undoLast: undoLast,
+    journalLength: journalLength, runOps: runOps
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = AF.SIM;
 })();
@@ -4238,7 +4317,24 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     version: AF.VERSION, gpu: 'pending', adapter: '', frames: 0, draws: 0, scene: 'showcase',
     layoutTotalBytes: L.total, tick: 0, items: 0, cpuMs: 0, cpuP95: 0, error: '',
     freeze: 0,                       // test hook: stop the simulation and the clock (R13)
+    rewinding: 0,                    // 1 while the world is being run backwards (W07/W09)
     stateHash: function () { return sim ? AF.SIM.stateHash(sim) : 0; },
+    // Test hooks: the journal length (W01/W09) and a build issued without a mouse (W09). A build
+    // during a rewind is ignored, so the journal is the thing to look at.
+    journal: function () { return sim ? AF.SIM.journalLength(sim) : 0; },
+    buildAt: function (cell, kind, r) {
+      if (rewinding) return 0;
+      return AF.SIM.pushCommand(sim, AF.SIM.CMD.BUILD, cell, (((r | 0) & 3) << 4) | (kind & 15));
+    },
+    // Hold or release the rewind without a key event (W07/W09 drive the same code path as Z).
+    rewindHold: function (on) {
+      on = on ? 1 : 0;
+      if (on && !rewindHeld) rewindTicks = 0;
+      rewindHeld = on;
+      return rewinding;
+    },
+    rewindFloor: function () { return sim ? AF.SIM.rewindFloor(sim) : 0; },
+
     // Test hooks: world to canvas pixels and canvas NDC to a build cell. Both allocate a
     // string, which is fine because the frame path never calls them.
     project: function (x, y, z) {
@@ -4263,6 +4359,12 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   const mouse = { nx: 0, ny: 0, has: false, drag: 0, lx: 0, ly: 0 };
   let slot = 0, rot = 0, reason = 0, shiftKey = false;
   let acc = 0, last = 0, gameT = 0, hudAt = 0, fpsAt = 0, framesMark = 0, fps = 0;
+  // Hold Z runs the world backwards (plan 9.1). REWIND_RATE is in game ticks per real tick, so 9
+  // means a little over nine times realtime: the acceptance gate is 8x and the measurement of a
+  // two second hold carries up to one frame of phase error, so the design speed sits above it. A
+  // frame longer than ~22 ms drops to half, because a rewind replay costs more than a step (plan 16).
+  const REWIND_RATE = 9, REWIND_SLOW = 1 / 45;
+  let rewindHeld = 0, rewinding = 0, rAcc = 0, rewindTicks = 0;
   // frame time ring, kept in a preallocated pair of arrays so the statistics allocate nothing
   const RING = 256, ring = new Float32Array(RING), sorted = new Float32Array(RING);
   let ringAt = 0, ringFill = 0;
@@ -4384,11 +4486,14 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     AF.RENDER.setGhostTint(ren, reason === 0);
   }
 
+  // A world change is always a journal entry, never an immediate mutation: the click lands at the
+  // next tick (33 ms), applyCommand checks canBuild again, and the journal is what a rewind and a
+  // replay both walk (plan 9.1). While the world runs backwards nothing is recorded (W09).
   function act() {
     const c = ren.ghostCell;
-    if (c < 0) return;
-    if (shiftKey) { AF.SIM.remove(sim, c); return; }
-    if (reason === 0) AF.SIM.build(sim, c, PALETTE[slot], rot);
+    if (c < 0 || rewinding) return;
+    if (shiftKey) AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, c, 0);
+    else if (reason === 0) AF.SIM.pushCommand(sim, AF.SIM.CMD.BUILD, c, (rot << 4) | PALETTE[slot]);
   }
 
   // ---- input -------------------------------------------------------------------
@@ -4423,7 +4528,10 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       else if (code === 'KeyE') slot = (slot + 1) % PALETTE.length;
       else if (code === 'KeyQ') slot = (slot + PALETTE.length - 1) % PALETTE.length;
       else if (code === 'KeyV') ren.shadowOn = ren.shadowOn ? 0 : 1;
-      else if (code === 'KeyX') { updateGhost(); if (ren.ghostCell >= 0) AF.SIM.remove(sim, ren.ghostCell); }
+      else if (code === 'KeyX') {
+        updateGhost();
+        if (ren.ghostCell >= 0 && !rewinding) AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, ren.ghostCell, 0);
+      } else if (code === 'KeyZ') { if (!rewindHeld) rewindTicks = 0; rewindHeld = 1; }
       else if (code.indexOf('Digit') === 0) {
         const n = Number(code.charAt(5));
         if (n >= 1 && n <= 9) slot = n - 1;
@@ -4432,7 +4540,10 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       } else return;
       ev.preventDefault();
     });
-    window.addEventListener('keyup', (ev) => { shiftKey = ev.shiftKey; });
+    window.addEventListener('keyup', (ev) => {
+      shiftKey = ev.shiftKey;
+      if (ev.code === 'KeyZ') rewindHeld = 0;
+    });
   }
 
   // ---- hud ---------------------------------------------------------------------
@@ -4468,11 +4579,13 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       ' ms   draw ' + ren.drawsLast + '\n' +
       'tick ' + sim.tick + ' (' + (sim.tick / L.TPS).toFixed(1) + ' s)   items ' + api.items +
       '   machines ' + sim.s.listCount[2] + '   nets ' + sim.s.netCount[0] +
-      '   passes ' + sim.passesLast + '\n' +
+      '   passes ' + sim.passesLast +
+      (rewinding ? '   REWIND -' + (rewindTicks / L.TPS).toFixed(1) + ' s of ' +
+        ((sim.tick - AF.SIM.rewindFloor(sim)) / L.TPS).toFixed(0) : '') + '\n' +
       (shiftKey ? 'shift-click removes' : NAMES[slot] + '  rot ' + rot) +
       '   -> ' + REASONS[reason] + cellText() + '\n' +
       'right drag orbit   middle drag pan   wheel zoom   1-9 / Q E select   R rotate   ' +
-      'shift-click remove   X remove   V shadows');
+      'shift-click remove   X remove   V shadows   Z rewind');
     hudAt = now;
   }
 
@@ -4486,7 +4599,29 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     acc += dt;
     if (api.freeze) {
       acc = 0;                         // frozen frame: same sim state, same clock, pixel stable
+    } else if (rewindHeld) {
+      // Hold Z (plan 9.1): run the world backwards at REWIND_RATE realtime until the 30 s window
+      // runs out. Nothing steps forward, so the clock, the journal and the game time all stand
+      // still; the field and the interpolation base are refreshed once per frame instead.
+      rewinding = 1;
+      rAcc += (dt > REWIND_SLOW ? REWIND_RATE * 0.5 : REWIND_RATE) * dt * L.TPS;
+      let back = rAcc | 0;
+      if (back > 32) back = 32;        // one frame never replays more than a keyframe window
+      if (back > 0) {
+        rAcc -= back;
+        const floor = AF.SIM.rewindFloor(sim);
+        const target = sim.tick - back > floor ? sim.tick - back : floor;
+        if (target < sim.tick) {
+          const from = sim.tick;
+          AF.SIM.rewindTo(sim, target);
+          rewindTicks += from - sim.tick;      // how far this hold has pulled the world back
+          AF.RENDER.snapshotPrev(ren);
+          AF.FIELD.upload(gpu.field, sim.s);
+        }
+      }
+      acc = 0;
     } else {
+      if (rewinding) { rewinding = 0; rAcc = 0; acc = 0; }   // released: carry nothing over
       while (acc >= DT) {
         AF.RENDER.snapshotPrev(ren);
         AF.SIM.step(sim);
@@ -4500,6 +4635,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     AF.RENDER.frame(ren, cam, gameT, acc / DT);
 
     api.frames++;
+    api.rewinding = rewinding;
     api.tick = sim.tick;
     api.draws = ren.drawsLast;
     api.items = AF.SIM.countItems(sim);
