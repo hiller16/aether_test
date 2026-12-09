@@ -7,6 +7,7 @@
     "prng.js",
     "grid.js",
     "sim.js",
+    "blueprint.js",
     "mesh.js",
     "camera.js",
     "raycast.js",

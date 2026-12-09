@@ -10,7 +10,7 @@ const ROOT = path.resolve(__dirname, '..');
 
 function load() {
   globalThis.AF = globalThis.AF || {};
-  for (const f of ['ns.js', 'layout.js', 'defs.js', 'prng.js', 'grid.js', 'sim.js']) {
+  for (const f of ['ns.js', 'layout.js', 'defs.js', 'prng.js', 'grid.js', 'sim.js', 'blueprint.js']) {
     require(path.join(ROOT, 'src', f));
   }
   return globalThis.AF;
@@ -18,7 +18,7 @@ function load() {
 
 function run(add, AF) {
   AF = AF || load();
-  const L = AF.LAYOUT, D = AF.DEFS, G = AF.GRID, S = AF.SIM;
+  const L = AF.LAYOUT, D = AF.DEFS, G = AF.GRID, S = AF.SIM, BP = AF.BLUEPRINT;
   const K = D.K, ITEM = D.ITEM, TAG = D.TAG, ST = D.ST, LANES = L.LANES, SP = L.ITEM_SPACING;
   const cell = (x, y, z) => x + 32 * (y + 32 * z);
   const xOf = c => c % 32;
@@ -929,6 +929,167 @@ function run(add, AF) {
       sim.s.cmdWrite === straight.s.cmdWrite && S.stateHash(sim) === S.stateHash(straight),
       'journal ' + sim.s.cmdWrite + ' vs ' + straight.s.cmdWrite + ', hash ' +
       S.stateHash(sim) + ' want ' + S.stateHash(straight));
+  }
+
+  // ==========================================================================
+  // W10-W12: the blueprint (plan 9.1). A 5 x 4 box holding 18 buildings is copied, rotated and
+  // pasted. Every check compares against offsets and orientations worked out here by hand, so a
+  // rotation that merely looks self-consistent inside src/blueprint.js still fails.
+  // ==========================================================================
+  const BOX = [
+    [0, 0, K.BELT, 1], [1, 0, K.BELT, 1], [2, 0, K.BELT, 1], [3, 0, K.SPLITTER, 2], [4, 0, K.PIPE, 0],
+    [0, 1, K.BELT, 2], [1, 1, K.PIPE, 1], [2, 1, K.MERGER, 3], [3, 1, K.BELT, 0], [4, 1, K.PIPE, 2],
+    [0, 2, K.FURNACE, 1], [1, 2, K.FORGE, 2], [2, 2, K.BELT, 3], [3, 2, K.PIPE, 3], [4, 2, K.CHUTE, 0],
+    [0, 3, K.BELT, 0], [1, 3, K.LIFT, 1], [2, 3, K.PIPE, 1]
+  ];
+  const BOX_W = 5, BOX_H = 4;
+  function buildBox(sim, x0, y0, z) {
+    let n = 0;
+    for (const e of BOX) if (B(sim, x0 + e[0], y0 + e[1], z, e[2], e[3])) n++;
+    return n;
+  }
+  // Where an offset of a w x h box goes after t quarter turns, worked out by hand: 90 degrees
+  // takes (dx, dy) to (h-1-dy, dx), which swaps the sides of a box that is not square.
+  function turnMap(dx, dy, w, h, t) {
+    if (t === 1) return [h - 1 - dy, dx];
+    if (t === 2) return [w - 1 - dx, h - 1 - dy];
+    if (t === 3) return [dy, w - 1 - dx];
+    return [dx, dy];
+  }
+  const kindAt = (sim, x, y, z) => sim.s.cellKind[cell(x, y, z)] & 15;
+  const rotAt = (sim, x, y, z) => (sim.s.cellKind[cell(x, y, z)] >> 4) & 3;
+  function itemsIn(sim, x0, y0, z, w, h) {
+    let n = 0;
+    for (let y = y0; y < y0 + h; y++) {
+      for (let x = x0; x < x0 + w; x++) n += sim.s.cellLaneCount[cell(x, y, z)];
+    }
+    return n;
+  }
+
+  // ---- W10 copy a running block onto empty ground ----------------------------
+  {
+    const sim = bench(127);
+    tag(sim, 5, 10, TAG.VEIN);
+    B(sim, 5, 10, 2, K.MINE, 0);                    // feeds the box from the west
+    const built = buildBox(sim, 6, 10, 2);
+    run_(sim, 300);
+    const srcItems = itemsIn(sim, 6, 10, 2, BOX_W, BOX_H);
+    const totalBefore = S.countItems(sim);
+    const picked = BP.select(sim, 6, 10, 2, 10, 13);
+    const j0 = S.journalLength(sim);
+    const n = BP.paste(sim, 16, 10, 2, 0, 1);
+    run_(sim, 3);
+    let ok = 0;
+    for (const e of BOX) {
+      if (kindAt(sim, 16 + e[0], 10 + e[1], 2) === e[2] && rotAt(sim, 16 + e[0], 10 + e[1], 2) === e[3]) ok++;
+    }
+    add('W10 a 5x4 box of 18 buildings copies onto empty ground cell for cell',
+      built === 18 && picked === 18 && BP.info().w === BOX_W && BP.info().h === BOX_H &&
+      n === 18 && ok === 18 && S.journalLength(sim) === j0 + 18,
+      built + ' built, selected ' + picked + ' (' + BP.info().w + 'x' + BP.info().h + '), pasted ' +
+      n + ', ' + ok + '/18 kinds and orientations match, journal ' + (S.journalLength(sim) - j0));
+    add('W10 the copy carries no items while the source still runs',
+      srcItems > 0 && itemsIn(sim, 16, 10, 2, BOX_W, BOX_H) === 0 &&
+      S.countItems(sim) === totalBefore,
+      'source ' + srcItems + ' items on its lines, copy ' +
+      itemsIn(sim, 16, 10, 2, BOX_W, BOX_H) + ', world total ' + totalBefore + ' before and ' +
+      S.countItems(sim) + ' after');
+  }
+
+  // ---- W11 a turn moves every piece and turns its ports ----------------------
+  {
+    const sim = mk(131);
+    flat(sim, 2, 6, 24, 24, 2);        // one big pad: the source plus a strip per turn
+    buildBox(sim, 6, 10, 2);
+    run_(sim, 2);
+    BP.select(sim, 6, 10, 2, 10, 13);
+    let allOk = 0, detail = [];
+    for (let t = 1; t <= 3; t++) {
+      const ox = 12, oy = 8 + 5 * t;                // one empty strip per turn
+      const n = BP.paste(sim, ox, oy, 2, t, 1);
+      run_(sim, 1);
+      let ok = 0;
+      for (const e of BOX) {
+        const p = turnMap(e[0], e[1], BOX_W, BOX_H, t);
+        if (kindAt(sim, ox + p[0], oy + p[1], 2) !== e[2] ||
+            rotAt(sim, ox + p[0], oy + p[1], 2) !== ((e[3] + t) & 3)) {
+          detail.push('t' + t + ' ' + e[0] + ',' + e[1] + '->' + p[0] + ',' + p[1]);
+        } else ok++;
+      }
+      if (n === 18 && ok === 18) allOk++;
+    }
+    add('W11 pasting at 90/180/270 puts every piece at the hand computed cell and orientation',
+      allOk === 3, allOk + '/3 turns complete, ' + detail.slice(0, 3).join(' ') +
+      ' (5x4 box, 18 pieces, rot advanced by the turn)');
+
+    // The splitter is the piece that proves a rotation is not just a shuffle: its two output
+    // ports have to follow the turn, so a copied run routes items where the original did.
+    const s2 = bench(137);
+    B(s2, 6, 10, 2, K.SPLITTER, 0);                 // port A = +x, port B = +y
+    B(s2, 7, 10, 2, K.BELT, 0); B(s2, 6, 11, 2, K.BELT, 0);
+    run_(s2, 1);
+    const ports0 = [s2.s.cellNext[cell(6, 10, 2)], s2.s.cellNext2[cell(6, 10, 2)]];
+    BP.select(s2, 6, 10, 2, 7, 11);                 // 2x2 box: the splitter and both belts
+    let portOk = 0, pDetail = [];
+    for (let t = 0; t <= 3; t++) {
+      const ox = 12 + 3 * t, oy = 10;
+      BP.paste(s2, ox, oy, 2, t, 1);
+      run_(s2, 1);
+      const sp = turnMap(0, 0, 2, 2, t);
+      const c = cell(ox + sp[0], oy + sp[1], 2);
+      const wantA = cell(ox + sp[0] + D.DX[t], oy + sp[1] + D.DY[t], 2);
+      const wantB = cell(ox + sp[0] + D.DX[(t + 1) & 3], oy + sp[1] + D.DY[(t + 1) & 3], 2);
+      if (kindAt(s2, ox + sp[0], oy + sp[1], 2) === K.SPLITTER &&
+          rotAt(s2, ox + sp[0], oy + sp[1], 2) === t &&
+          s2.s.cellNext[c] === wantA && s2.s.cellNext2[c] === wantB) portOk++;
+      else pDetail.push('t' + t + ' next ' + s2.s.cellNext[c] + '/' + s2.s.cellNext2[c] +
+        ' want ' + wantA + '/' + wantB);
+    }
+    add('W11 a copied splitter keeps both output ports pointing at the copied belts',
+      portOk === 4 && ports0[0] === cell(7, 10, 2) && ports0[1] === cell(6, 11, 2),
+      portOk + '/4 turns, original ports ' + ports0[0] + '/' + ports0[1] +
+      (pDetail.length ? ', ' + pDetail.slice(0, 2).join(' ') : ''));
+  }
+
+  // ---- W12 a rejected block leaves the world alone ---------------------------
+  {
+    const sim = bench(139);
+    buildBox(sim, 6, 10, 2);
+    run_(sim, 30);
+    BP.select(sim, 6, 10, 2, 10, 13);
+    const h0 = S.stateHash(sim), j0 = S.journalLength(sim);
+    const stillClean = (tag_, why, cell0) => {
+      const same = S.stateHash(sim) === h0 && S.journalLength(sim) === j0 &&
+        BP.info().count === 18;
+      return same;
+    };
+    // 1 overlap: the destination already holds the middle of the block
+    const o1 = BP.paste(sim, 8, 11, 2, 0, 1);
+    const c1 = stillClean('overlap');
+    // 2 out of bounds: a 5 wide box hung off x = 30 leaves the island
+    const o2 = BP.paste(sim, 30, 10, 2, 0, 1);
+    const c2 = stillClean('out');
+    // 3 support: a hole two levels below the paste gives the block nothing to stand on
+    flat(sim, 2, 4, 9, 4, 0);
+    const o3 = BP.paste(sim, 3, 4, 2, 0, 1);
+    const c3 = stillClean('support');
+    add('W12 overlap, out of bounds and missing support each reject the whole block',
+      o1 === 0 && o2 === 0 && o3 === 0 && c1 && c2 && c3 &&
+      BP.info().fail === G.R.NO_SUPPORT,
+      'overlap ' + o1 + ' (reason ' + BP.info().fail + '), out of bounds ' + o2 +
+      ', support ' + o3 + '; hash and journal unchanged after all three: ' + (c1 && c2 && c3));
+    // and the block is still in hand afterwards, so the next attempt can succeed
+    const n = BP.paste(sim, 16, 14, 2, 2, 1);
+    run_(sim, 2);
+    let ok = 0;
+    for (const e of BOX) {
+      const p = turnMap(e[0], e[1], BOX_W, BOX_H, 2);
+      if (kindAt(sim, 16 + p[0], 14 + p[1], 2) === e[2]) ok++;
+    }
+    add('W12 after three rejections the held block still pastes normally',
+      n === 18 && ok === 18 && S.journalLength(sim) === j0 + 18 && S.stateHash(sim) !== h0,
+      'pasted ' + n + ' with turn 2, ' + ok + '/18 cells filled, journal ' +
+      (S.journalLength(sim) - j0));
   }
 }
 

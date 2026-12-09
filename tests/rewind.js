@@ -1,6 +1,7 @@
 'use strict';
 // The browser side of the W group: W03 (cross environment determinism), W07 (the rewind is
-// visibly faster than realtime) and W09 (nothing is built while the world runs backwards).
+// visibly faster than realtime), W09 (nothing is built while the world runs backwards) and the
+// blueprint wiring (W10/W12 through the page's own select/paste calls).
 // docs/acceptance.md rows W03, W07, W09; the rest of the group is proven on Node (tests/logic.js).
 //
 //   node tests/verify.js --full          (this file runs as part of the harness)
@@ -86,6 +87,46 @@ async function run(add, opts) {
       holding === 1 && j1 === j0 && j3 === j2 + 1 && kind === '2',
       'journal ' + j0 + ' -> ' + j1 + ' while held, ' + j2 + ' -> ' + j3 + ' after release,' +
       ' cell ' + BELT_B + ' kind ' + kind);
+
+    // ---- the blueprint in the running page (W10/W12 wiring) -------------------
+    // The logic group proves the arithmetic; this proves the page really goes through the same
+    // calls: a strip of the showcase factory is copied at 90 degrees, and a paste that overlaps
+    // what it just made records nothing at all.
+    const pick = JSON.parse(await js('(function(){var s = __aether.debug.sim, o = [], free = 0;' +
+      'for (var x = 10; x <= 14; x++) {' +
+      '  var k = s.s.cellKind[x + 32 * (14 + 32 * 3)];' +
+      '  if ((k & 15) !== 0) o.push((k & 15) + ":" + ((k >> 4) & 3));' +
+      '}' +
+      'for (var y = 8; y <= 12; y++) if ((s.s.cellKind[21 + 32 * (y + 32 * 3)] & 15) === 0) free++;' +
+      'return JSON.stringify({n: __aether.bpSelect(10, 14, 14, 14, 3), box: __aether.bp(),' +
+      '  src: o, free: free});})()'));
+    const pj0 = Number(await js('__aether.journal()'));
+    const nPaste = Number(await js('__aether.bpPaste(21, 8, 3, 1)'));
+    await cdp.sleep(450);
+    const dst = JSON.parse(await js('(function(){var s = __aether.debug.sim, o = [];' +
+      'for (var d = 0; d < 5; d++) {' +
+      '  var k = s.s.cellKind[21 + 32 * ((8 + d) + 32 * 3)];' +
+      '  o.push((k & 15) + ":" + ((k >> 4) & 3));' +
+      '}return JSON.stringify(o);})()'));
+    // a 5 x 1 strip turned 90 degrees becomes a 1 x 5 column, one cell per source piece
+    let want = [];
+    for (let i = 0; i < pick.src.length; i++) {
+      const f = pick.src[i].split(':');
+      want.push(f[0] + ':' + (((Number(f[1]) + 1) & 3)));
+    }
+    const pj1 = Number(await js('__aether.journal()'));
+    add('W10 the page copies a strip of the factory and turns it 90 degrees',
+      pick.n === pick.src.length && pick.src.length >= 4 && pick.free === 5 &&
+      nPaste === pick.n && pj1 === pj0 + pick.n && dst.join(' ') === want.join(' '),
+      pick.src.length + ' pieces at y=14 (box ' + pick.box.w + 'x' + pick.box.h + '), pasted ' +
+      nPaste + ' onto ' + pick.free + '/5 free cells at x=21, journal ' + pj0 + ' -> ' + pj1 +
+      ': got ' + dst.join(' ') + ' want ' + want.join(' '));
+    const jr0 = Number(await js('__aether.journal()'));
+    const nOver = Number(await js('__aether.bpPaste(21, 9, 3, 0)'));
+    const jr1 = Number(await js('__aether.journal()'));
+    add('W12 a paste that overlaps the block it just made records nothing',
+      nOver === 0 && jr1 === jr0,
+      'paste returned ' + nOver + ', journal ' + jr0 + ' -> ' + jr1);
 
     add('W group finished with no page errors', b.errors.length === 0,
       b.errors.slice(0, 2).join(' / ') || '0 errors');

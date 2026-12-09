@@ -182,7 +182,10 @@
 
   function surfaceZ(s, c) { return s.terrainH[c & (GRID_X * GRID_Y - 1)]; }
 
-  function canBuild(s, c, kind, rot) {
+  // The optional 5th argument is an occupancy mask. A blueprint paste runs the whole block through
+  // this function first and treats the cells of the block as already built when it checks their
+  // support, without any of them counting as occupied (plan 9.1, W12).
+  function canBuild(s, c, kind, rot, extra) {
     if (c < 0 || c >= L.NC) return R.OUT;
     if (kind <= 0 || kind > 14) return R.NOT_BUILDABLE;
     if ((s.cellKind[c] & 15) !== 0) return R.OCCUPIED;
@@ -198,12 +201,14 @@
     } else if (z !== h) {
       if (z - h > 3) return R.TOO_HIGH;
       const below = nbDown(c);
-      let hang = false;
+      let hang = extra !== undefined && below >= 0 && extra[below] !== 0;
+      if (!hang && below >= 0 && (s.cellKind[below] & 15) !== 0) hang = true;
       for (let d = 0; d < 4 && !hang; d++) {
         const t = nbDir(c, d);
-        if (t >= 0 && (s.cellKind[t] & 15) !== 0) hang = true;
+        if (t >= 0 && ((s.cellKind[t] & 15) !== 0 ||
+            (extra !== undefined && extra[t] !== 0))) hang = true;
       }
-      if (!((below >= 0 && (s.cellKind[below] & 15) !== 0) || hang)) return R.NO_SUPPORT;
+      if (!hang) return R.NO_SUPPORT;
     }
     return R.OK;
   }

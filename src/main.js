@@ -38,6 +38,20 @@
       return rewinding;
     },
     rewindFloor: function () { return sim ? AF.SIM.rewindFloor(sim) : 0; },
+    // Blueprint hooks (W10-W12): the same calls the mouse drives, without a mouse.
+    bp: function () {
+      const i = BP.info();
+      return { count: i.count, w: i.w, h: i.h, turn: i.turn, fail: i.fail, anchor: bpAnchor };
+    },
+    bpSelect: function (x0, y0, x1, y1, z) {
+      bpAnchor = -1;
+      return sim ? BP.select(sim, x0, y0, z, x1, y1) : 0;
+    },
+    bpRotate: function (n) { return BP.rotate(n | 0); },
+    bpPaste: function (x, y, z, turn) {
+      if (!sim || rewinding) return 0;
+      return BP.paste(sim, x, y, z, turn === undefined ? undefined : (turn | 0), 1);
+    },
 
     // Test hooks: world to canvas pixels and canvas NDC to a build cell. Both allocate a
     // string, which is fine because the frame path never calls them.
@@ -62,6 +76,9 @@
   const ray = new Float32Array(6);
   const mouse = { nx: 0, ny: 0, has: false, drag: 0, lx: 0, ly: 0 };
   let slot = 0, rot = 0, reason = 0, shiftKey = false;
+  const BP = AF.BLUEPRINT;              // src/blueprint.js: select, rotate, paste a block
+  const ghostXYZ = new Int32Array(3);   // placement cell of the ghost, for the paste anchor
+  let bpAnchor = -1;                    // first corner of a selection, -1 while marking
   let acc = 0, last = 0, gameT = 0, hudAt = 0, fpsAt = 0, framesMark = 0, fps = 0;
   // Hold Z runs the world backwards (plan 9.1). REWIND_RATE is in game ticks per real tick, so 9
   // means a little over nine times realtime: the acceptance gate is 8x and the measurement of a
@@ -182,12 +199,35 @@
     if (p[8] === 0 || gx < 0 || gy < 0 || gz < 0 ||
         gx >= L.GRID_X || gy >= L.GRID_Y || gz >= L.GRID_Z) { ren.ghostCell = -1; return; }
     const c = gx + L.GRID_X * (gy + L.GRID_Y * gz);
+    ghostXYZ[0] = gx; ghostXYZ[1] = gy; ghostXYZ[2] = gz;
     ren.ghostCell = c;
     const taken = (sim.s.cellKind[c] & 15) !== 0;
-    ren.ghostKind = shiftKey && taken ? (sim.s.cellKind[c] & 15) : PALETTE[slot];
-    ren.ghostRot = shiftKey && taken ? (sim.s.cellKind[c] >> 4) : rot;
-    reason = shiftKey ? (taken ? 0 : 8) : AF.GRID.canBuild(sim.s, c, PALETTE[slot], rot);
+    if (BP.info().count > 0 && !shiftKey) {
+      // A held blueprint turns the click into a paste, so the ghost previews the block: the anchor
+      // piece is drawn and tinted by whether the whole block would fit here (plan 9.1).
+      ren.ghostKind = sim.s.bpKind[0];
+      ren.ghostRot = sim.s.bpRot[0];
+      reason = BP.plan(sim, gx, gy, gz) > 0 ? 0 : BP.info().fail;
+    } else {
+      ren.ghostKind = shiftKey && taken ? (sim.s.cellKind[c] & 15) : PALETTE[slot];
+      ren.ghostRot = shiftKey && taken ? (sim.s.cellKind[c] >> 4) : rot;
+      reason = shiftKey ? (taken ? 0 : 8) : AF.GRID.canBuild(sim.s, c, PALETTE[slot], rot);
+    }
     AF.RENDER.setGhostTint(ren, reason === 0);
+  }
+
+  // B marks the first corner of a selection, B again takes the box between the two marks as the
+  // blueprint; Escape drops whatever is held (plan 9.1).
+  function bpMark() {
+    updateGhost();
+    const c = ren.ghostCell;
+    if (c < 0) return 0;
+    if (bpAnchor < 0) { bpAnchor = c; return 1; }
+    const ax = bpAnchor % L.GRID_X, ay = ((bpAnchor / L.GRID_X) | 0) % L.GRID_Y;
+    const az = (bpAnchor / (L.GRID_X * L.GRID_Y)) | 0;
+    const n = BP.select(sim, ax, ay, az, ghostXYZ[0], ghostXYZ[1]);
+    bpAnchor = -1;
+    return n;
   }
 
   // A world change is always a journal entry, never an immediate mutation: the click lands at the
@@ -196,6 +236,12 @@
   function act() {
     const c = ren.ghostCell;
     if (c < 0 || rewinding) return;
+    if (BP.info().count > 0 && bpAnchor < 0 && !shiftKey) {
+      // A held blueprint pastes as a block: one BUILD per building, in the order the plan proved
+      // works, so a paste rewinds and replays like any other build (plan 9.1, W04).
+      BP.paste(sim, ghostXYZ[0], ghostXYZ[1], ghostXYZ[2], undefined, 1);
+      return;
+    }
     if (shiftKey) AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, c, 0);
     else if (reason === 0) AF.SIM.pushCommand(sim, AF.SIM.CMD.BUILD, c, (rot << 4) | PALETTE[slot]);
   }
@@ -228,7 +274,12 @@
     window.addEventListener('keydown', (ev) => {
       shiftKey = ev.shiftKey;
       const code = ev.code;
-      if (code === 'KeyR') rot = (rot + 1) & 3;
+      if (code === 'KeyR') {
+        // With a blueprint held, R turns the block instead of the piece being placed (W11)
+        if (BP.info().count > 0) BP.rotate(1); else rot = (rot + 1) & 3;
+      }
+      else if (code === 'KeyB') bpMark();
+      else if (code === 'Escape') { BP.clear(); bpAnchor = -1; }
       else if (code === 'KeyE') slot = (slot + 1) % PALETTE.length;
       else if (code === 'KeyQ') slot = (slot + PALETTE.length - 1) % PALETTE.length;
       else if (code === 'KeyV') ren.shadowOn = ren.shadowOn ? 0 : 1;
@@ -274,6 +325,14 @@
     return '   @ ' + pickCell[0] + ',' + pickCell[1] + ',' + pickCell[2];
   }
 
+  // The blueprint part of the HUD line: the box that is held, or how far the selection got.
+  function bpText() {
+    const i = BP.info();
+    if (i.count > 0) return '   BP ' + i.count + ' (' + i.w + 'x' + i.h + ') turn ' + (i.turn * 90);
+    if (bpAnchor >= 0) return '   BP corner 1 of 2';
+    return '';
+  }
+
   function updateHud(now) {
     let sum = 0;
     for (let i = 0; i < ringFill; i++) sum += ring[i];
@@ -286,10 +345,10 @@
       '   passes ' + sim.passesLast +
       (rewinding ? '   REWIND -' + (rewindTicks / L.TPS).toFixed(1) + ' s of ' +
         ((sim.tick - AF.SIM.rewindFloor(sim)) / L.TPS).toFixed(0) : '') + '\n' +
-      (shiftKey ? 'shift-click removes' : NAMES[slot] + '  rot ' + rot) +
+      (shiftKey ? 'shift-click removes' : NAMES[slot] + '  rot ' + rot) + bpText() +
       '   -> ' + REASONS[reason] + cellText() + '\n' +
       'right drag orbit   middle drag pan   wheel zoom   1-9 / Q E select   R rotate   ' +
-      'shift-click remove   X remove   V shadows   Z rewind');
+      'B blueprint   shift-click remove   X remove   V shadows   Z rewind');
     hudAt = now;
   }
 
