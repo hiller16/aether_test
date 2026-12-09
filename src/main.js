@@ -53,6 +53,32 @@
       return BP.paste(sim, x, y, z, turn === undefined ? undefined : (turn | 0), 1);
     },
 
+    // Level hooks (K05, K08, S06): which level is loaded, whether it is cleared, the settlement
+    // numbers the panel shows, and a way to change level without reloading the page.
+    level: 0,
+    levelInfo: function () {
+      const lv = sim ? LV.current(sim) : null;
+      return lv ? { id: lv.id, name: lv.name, goal: lv.goal, limit: lv.limit,
+        target: lv.target.count, extra: lv.extra.length } : null;
+    },
+    progress: function () { return sim ? LV.progress(sim) : 0; },
+    won: function () { return sim ? LV.won(sim) ? 1 : 0 : 0; },
+    conditions: function () { return sim ? LV.conditions(sim).join(',') : ''; },
+    stats: function () {
+      if (!sim || !LV.current(sim)) return null;
+      return LV.statsOf(sim, { rewinds: hud ? hud.rewinds : 0, draws: ren ? ren.drawsLast : 0 });
+    },
+    loadLevel: function (n) { return doLoadLevel(n); },
+    // The island shell in the geometry buffer: how wide it is, how much of it is in use and a
+    // fingerprint of its contents, so a test can prove a level load replaced it (S06/S07).
+    island: function () {
+      return ren ? { count: ren.islandCount, cap: ren.islandCap, hash: ren.islandHash } : null;
+    },
+    // Run the live world forward without drawing (K08 needs a finished level inside the page).
+    // ops uses the same seven fields SIM.runOps takes, keyed on the absolute tick; the loop stops
+    // as soon as every condition of the level is met. Returns the tick it stopped at.
+    fastForward: function (n, ops) { return fastForward(n | 0, ops); },
+
     // Test hooks: world to canvas pixels and canvas NDC to a build cell. Both allocate a
     // string, which is fine because the frame path never calls them.
     project: function (x, y, z) {
@@ -72,14 +98,17 @@
   };
   globalThis.__aether = api;
 
-  let sim = null, cam = null, gpu = null, ren = null;
+  let sim = null, cam = null, gpu = null, ren = null, hud = null;
+  const HUD = AF.HUD;                  // src/hud.js: goal, dashboard, build bar, settlement
   const ray = new Float32Array(6);
   const mouse = { nx: 0, ny: 0, has: false, drag: 0, lx: 0, ly: 0 };
   let slot = 0, rot = 0, reason = 0, shiftKey = false;
   const BP = AF.BLUEPRINT;              // src/blueprint.js: select, rotate, paste a block
+  const LV = AF.LEVEL;                  // src/level.js: goals, progress and the settlement numbers
   const ghostXYZ = new Int32Array(3);   // placement cell of the ghost, for the paste anchor
   let bpAnchor = -1;                    // first corner of a selection, -1 while marking
   let acc = 0, last = 0, gameT = 0, hudAt = 0, fpsAt = 0, framesMark = 0, fps = 0;
+  const HUD_PERIOD = 250;              // the interface clock: 4 Hz (acceptance Z05)
   // Hold Z runs the world backwards (plan 9.1). REWIND_RATE is in game ticks per real tick, so 9
   // means a little over nine times realtime: the acceptance gate is 8x and the measurement of a
   // two second hold carries up to one frame of phase error, so the design speed sits above it. A
@@ -90,7 +119,11 @@
   const RING = 256, ring = new Float32Array(RING), sorted = new Float32Array(RING);
   let ringAt = 0, ringFill = 0;
 
-  function show(text) { if (boot) boot.textContent = text; }
+  // The status line is a HUD node too, so its writes are counted with every other one (Z05).
+  function show(text) {
+    if (hud) HUD.setText('status', text);
+    else if (boot) boot.textContent = text;
+  }
 
   // Fixed drawing buffer regardless of devicePixelRatio (spec section 3).
   function fit() {
@@ -100,6 +133,67 @@
     const scale = Math.min(window.innerWidth / w, window.innerHeight / h);
     canvas.style.width = Math.round(w * scale) + 'px';
     canvas.style.height = Math.round(h * scale) + 'px';
+  }
+
+  // ---- levels (M5) ---------------------------------------------------------------
+  // Load one of the levels: the world, the camera, the clock and the interface all start over.
+  // The warm-up runs the world a little so the first frame is not an empty island.
+  function doLoadLevel(n) {
+    if (!sim) return 0;
+    const lv = LV.loadLevel(sim, n | 0);
+    api.level = lv.id;
+    gameT = 0; acc = 0;
+    if (hud) {
+      HUD.hidePanel(hud);
+      hud.rewinds = 0; hud.lastSec = -1; hud.ringAt = 0; hud.rate = 0;
+      hud.tickMark = 0; hud.tickMarkSec = 0;
+      hud.tickRate = 0;
+    }
+    if (cam) {
+      cam.tx = lv.cam.tx; cam.ty = lv.cam.ty; cam.tz = lv.cam.tz;
+      cam.dist = lv.cam.dist; cam.yaw = lv.cam.yaw; cam.pitch = lv.cam.pitch;
+      cam.sTx = cam.tx; cam.sTy = cam.ty; cam.sYaw = cam.yaw; cam.sPitch = cam.pitch;
+      cam.sDist = cam.dist;
+    }
+    rewindHeld = 0; rewinding = 0; rewindTicks = 0; rAcc = 0;
+    if (ren) AF.RENDER.refreshIsland(ren);   // the shell is terrain geometry, so it follows the level
+    AF.FIELD.upload(gpu.field, sim.s);
+    return lv.id;
+  }
+
+  // The scripted ops of tests/scripts/*.js applied to the live world, tick by tick, with no
+  // rendering in between. Terrain ops rebuild the topology the way SIM.runOps does.
+  function fastForward(n, ops) {
+    const S = AF.SIM, G = AF.GRID;
+    let shaped = 0;
+    for (let t = 0; t < n; t++) {
+      const tick = sim.tick + 1;
+      let terrain = 0;
+      if (ops) {
+        for (let i = 0; i < ops.length; i++) {
+          const o = ops[i];
+          // The script counts ticks from the level load, the page clock does not stop between the
+          // load and this call, so the first round takes every op that is already due (in script
+          // order) instead of matching one tick exactly.
+          if (t === 0 ? o[0] > tick : o[0] !== tick) continue;
+          const what = o[1], x = o[2], y = o[3], z = o[4], arg = o[5], arg2 = o[6];
+          if (what === S.OP.FLATTEN) { G.flatten(sim.s, x, y, arg, arg2, z); terrain = 1; }
+          else if (what === S.OP.TAG) { sim.s.terrainTag[y * L.GRID_X + x] = arg; terrain = 1; }
+          else if (what === S.OP.BUILD) S.pushCommand(sim, S.CMD.BUILD, D.cellOf(x, y, z), (arg2 << 4) | arg);
+          else if (what === S.OP.REMOVE) S.pushCommand(sim, S.CMD.REMOVE, D.cellOf(x, y, z), 0);
+        }
+      }
+      if (terrain) { G.rebuildTopology(sim.s); shaped = 1; }
+      S.step(sim);
+      LV.sample(sim);
+      const c = LV.conditions(sim);
+      let all = true;
+      for (let i = 0; i < c.length; i++) if (!c[i]) all = false;
+      if (all && LV.won(sim)) break;
+    }
+    if (shaped && ren) AF.RENDER.refreshIsland(ren);
+    AF.FIELD.upload(gpu.field, sim.s);
+    return sim.tick;
   }
 
   // ---- the showcase world (M2) -------------------------------------------------
@@ -287,6 +381,8 @@
         updateGhost();
         if (ren.ghostCell >= 0 && !rewinding) AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, ren.ghostCell, 0);
       } else if (code === 'KeyZ') { if (!rewindHeld) rewindTicks = 0; rewindHeld = 1; }
+      // Enter walks on to the next level once this one is cleared (plan 13).
+      else if (code === 'Enter') { if (LV.won(sim)) doLoadLevel((api.level % 3) + 1); }
       else if (code.indexOf('Digit') === 0) {
         const n = Number(code.charAt(5));
         if (n >= 1 && n <= 9) slot = n - 1;
@@ -333,23 +429,46 @@
     return '';
   }
 
+  // The object the HUD reads. Filled in place so the 4 Hz update allocates nothing either; the
+  // only allocation left in the interface is the statistics object of a finished level.
+  const hudCtx = {
+    sim: null, scene: '', fps: 0, cpuP50: 0, cpuP95: 0, draws: 0, instances: 0,
+    reason: 0, reasons: REASONS, names: NAMES, rot: 0, shift: false, bp: '', cell: '',
+    stats: null, hint: 'Enter next level'
+  };
+
   function updateHud(now) {
     let sum = 0;
     for (let i = 0; i < ringFill; i++) sum += ring[i];
+    const avg = sum / (ringFill || 1);
     api.cpuP95 = percentile(0.95);
-    show('Aether Forge ' + api.version + '   ' + fps.toFixed(0) + ' fps   cpu ' +
-      (sum / (ringFill || 1)).toFixed(2) + ' / p95 ' + api.cpuP95.toFixed(2) +
-      ' ms   draw ' + ren.drawsLast + '\n' +
+    hudCtx.sim = sim;
+    hudCtx.scene = api.scene;
+    hudCtx.fps = fps;
+    hudCtx.cpuP50 = percentile(0.50);
+    hudCtx.cpuP95 = api.cpuP95;
+    hudCtx.draws = ren.drawsLast;
+    hudCtx.instances = ren.nParts + ren.nItems + ren.nClouds + ren.islandCount;
+    hudCtx.reason = reason;
+    hudCtx.rot = rot;
+    hudCtx.shift = shiftKey;
+    hudCtx.bp = bpText();
+    hudCtx.cell = cellText();
+    hudCtx.stats = LV.won(sim) ? LV.statsOf(sim, { rewinds: hud.rewinds, draws: ren.drawsLast }) : null;
+    hud.slot = slot;                      // the highlight follows the keyboard as well as the mouse
+    if (hud) HUD.update(hud, hudCtx);
+    show('Aether Forge ' + api.version + '   ' + api.scene + '   ' + fps.toFixed(0) + ' fps' +
+      '   cpu ' + avg.toFixed(2) + ' / p50 ' + hudCtx.cpuP50.toFixed(2) + ' / p95 ' +
+      api.cpuP95.toFixed(2) + ' ms   draw ' + ren.drawsLast + '\n' +
       'tick ' + sim.tick + ' (' + (sim.tick / L.TPS).toFixed(1) + ' s)   items ' + api.items +
       '   machines ' + sim.s.listCount[2] + '   nets ' + sim.s.netCount[0] +
       '   passes ' + sim.passesLast +
       (rewinding ? '   REWIND -' + (rewindTicks / L.TPS).toFixed(1) + ' s of ' +
         ((sim.tick - AF.SIM.rewindFloor(sim)) / L.TPS).toFixed(0) : '') + '\n' +
-      (shiftKey ? 'shift-click removes' : NAMES[slot] + '  rot ' + rot) + bpText() +
-      '   -> ' + REASONS[reason] + cellText() + '\n' +
-      'right drag orbit   middle drag pan   wheel zoom   1-9 / Q E select   R rotate   ' +
-      'B blueprint   shift-click remove   X remove   V shadows   Z rewind');
-    hudAt = now;
+      NAMES[slot] + '  rot ' + rot + bpText() + '   -> ' + REASONS[reason] + cellText() + '\n' +
+      'right drag orbit   middle drag pan   wheel zoom   1-0 / Q E select   R rotate\n' +
+      'B blueprint   X remove   shift-click removes   V shadows   Z rewind   M sound   ' +
+      'Enter next level');
   }
 
   // ---- frame -------------------------------------------------------------------
@@ -384,10 +503,15 @@
       }
       acc = 0;
     } else {
-      if (rewinding) { rewinding = 0; rAcc = 0; acc = 0; }   // released: carry nothing over
+      if (rewinding) {
+        // Released: carry nothing over. One hold counts once in the settlement panel (K08).
+        if (rewindTicks > 0 && hud) hud.rewinds++;
+        rewinding = 0; rAcc = 0; acc = 0;
+      }
       while (acc >= DT) {
         AF.RENDER.snapshotPrev(ren);
         AF.SIM.step(sim);
+        LV.sample(sim);                          // goal progress, peak temperature, throughput
         AF.FIELD.upload(gpu.field, sim.s);     // one writeBuffer of the boundary conditions (G05)
         acc -= DT;
       }
@@ -411,7 +535,13 @@
       fps = (api.frames - framesMark) / ((now - fpsAt) * 0.001);
       fpsAt = now; framesMark = api.frames;
     }
-    if (now - hudAt >= 250) updateHud(now);
+    // The interface runs on its own 4 Hz clock, anchored instead of reset, so a fast frame never
+    // squeezes a fifth update into the same second (Z05 counts writes per node per second).
+    if (now - hudAt >= HUD_PERIOD) {
+      hudAt += HUD_PERIOD;
+      if (now - hudAt >= HUD_PERIOD) hudAt = now;   // a long stall: catch up by skipping, not twice
+      updateHud(now);
+    }
     requestAnimationFrame(frame);
   }
 
@@ -443,8 +573,12 @@
       const warm = scene === 'pressure' ? 2400 : 600;
       for (let i = 0; i < warm; i++) AF.SIM.step(sim);
       bindInput();
-      api.debug = { ren: ren, cam: cam, gpu: gpu, sim: sim };
+      // The interface exists once the world does: every node it will ever own is made here.
+      hud = HUD.create(document, { palette: PALETTE, names: NAMES, onPick: function (i) { slot = i; } });
+      HUD.show(hud, 1);
+      api.debug = { ren: ren, cam: cam, gpu: gpu, sim: sim, hud: hud };
       api.field = AF.FIELD.hooks(gpu.field, sim);   // acceptance probes (docs/acceptance.md G/Z)
+      api.hud = HUD.hooks(hud);                     // Z05 counters, K05/K08 panel reads
       api.gpu = 'ok';
       if (boot && boot.classList) boot.classList.add('live');
       last = performance.now();

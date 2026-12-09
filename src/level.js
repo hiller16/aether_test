@@ -11,6 +11,7 @@
   const GX = L.GRID_X, GY = L.GRID_Y;
   const TPS = L.TPS;
   const WINDOW = 20;                 // level 3's rolling throughput window, in seconds
+  const DRAWS = 30;                  // the per frame draw call budget of plan 8 / acceptance R03
   const RING = 64;                   // one sample per second, so 64 s of history
   const cell = (x, y, z) => x + GX * (y + GY * z);
 
@@ -145,7 +146,8 @@
   // Called once per tick by the caller that owns the clock (the page every frame, the tests every
   // step). It never allocates: everything it touches was made in state().
   function sample(sim) {
-    const v = state(sim), lv = LEVELS[v.idx];
+    const v = state(sim), lv = current(sim);
+    if (!lv) return v;                 // a sandbox scene has no goal to track
     const got = delivered(sim, lv.target.item);
     const p = lv.target.count > 0 ? got / lv.target.count : 0;
     if (p > v.best) v.best = p;
@@ -162,13 +164,15 @@
   }
 
   // 0..1, monotonic except for nothing: the value only ever follows the best count so far, and a
-  // rewind lowers the counters but not the best (K06).
-  function progress(sim) { return Math.min(1, state(sim).best); }
-  function won(sim) { return state(sim).goalTick >= 0; }
+  // rewind lowers the counters but not the best (K06). A sandbox scene has no level at all, so
+  // every reader here tolerates a state without one (the showcase and pressure worlds).
+  function current(sim) { const v = sim.lv; return v ? LEVELS[v.idx] : null; }
+  function progress(sim) { const v = sim.lv; return v ? Math.min(1, v.best) : 0; }
+  function won(sim) { const v = sim.lv; return !!v && !!LEVELS[v.idx] && v.goalTick >= 0; }
 
   // Every condition of the level, in the order the HUD lists them.
   function conditions(sim) {
-    const lv = LEVELS[state(sim).idx], v = state(sim);
+    const lv = current(sim) || LEVELS[1], v = state(sim);
     const out = [won(sim)];
     if (lv.id === 3) out.push(!v.hot, v.held === 1);
     return out;
@@ -184,7 +188,7 @@
   // The settlement and __aether.stats() read the same object, so K08 really compares the
   // panel with the numbers behind it. Allocated on purpose: it is built on demand, not per frame.
   function statsOf(sim, extra) {
-    const lv = LEVELS[state(sim).idx], v = state(sim), s = sim.s, st = s.stats;
+    const lv = current(sim) || LEVELS[1], v = state(sim), s = sim.s, st = s.stats;
     const seconds = (v.goalTick >= 0 ? v.goalTick : sim.tick) / TPS;
     const per = new Int32Array(16);
     let buildings = 0;
@@ -215,7 +219,7 @@
       built: Math.round(st[D.ST.BUILT]), removed: Math.round(st[D.ST.REMOVED]),
       rewinds: extra ? extra.rewinds | 0 : 0,
       draws: extra ? extra.draws | 0 : 0,
-      maxDraws: L.MAX_PASSES,
+      maxDraws: DRAWS,
       won: won(sim) ? 1 : 0,
       hot: v.hot, held: v.held, rate: Math.round(v.rate * 10) / 10,
       progress: Math.round(progress(sim) * 1000) / 1000
@@ -236,7 +240,11 @@
 
   // The HUD line: goal text, n / N, and the two sub conditions for level 3.
   function goalText(sim, out) {
-    const lv = LEVELS[state(sim).idx], v = state(sim);
+    const lv = current(sim), v = state(sim);
+    if (!lv) {
+      out.text = 'sandbox'; out.count = ''; out.pct = 0; out.sub = '';
+      return out;
+    }
     const got = Math.round(delivered(sim, lv.target.item));
     out.text = lv.goal;
     out.count = got + ' / ' + lv.target.count;
@@ -280,12 +288,13 @@
   }
 
   const LV = {
-    LEVELS: LEVELS, loadLevel: loadLevel, sample: sample, state: state, runLevel: runLevel,
+    LEVELS: LEVELS, current: current, loadLevel: loadLevel, sample: sample, state: state,
+    runLevel: runLevel,
     progress: progress, won: won, conditions: conditions,
     delivered: delivered, peakReactor: peakReactor, peakAny: peakAny,
     statsOf: statsOf, goalText: goalText, hasExtra: hasExtra,
     PANEL: PANEL, PANEL_LABEL: PANEL_LABEL,
-    WINDOW: WINDOW, RING: RING
+    WINDOW: WINDOW, RING: RING, DRAWS: DRAWS
   };
   AF.LEVEL = LV;
   if (typeof module !== 'undefined' && module.exports) module.exports = LV;

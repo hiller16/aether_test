@@ -229,6 +229,9 @@ function allocChecks() {
   if (WANT_BROWSER && fs.existsSync(path.join(ROOT, 'tests', 'rewind.js'))) {
     await require('./rewind.js').run(add, { out: path.join(ROOT, '_test') });
   }
+  if (WANT_BROWSER && fs.existsSync(path.join(ROOT, 'tests', 'hud.js'))) {
+    await require('./hud.js').run(add, { out: path.join(ROOT, '_test') });
+  }
   if (WANT_PERF && fs.existsSync(path.join(ROOT, 'tests', 'perf.js'))) {
     await require('./perf.js').run(add, { out: path.join(ROOT, '_perf') });
   }

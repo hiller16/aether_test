@@ -13,6 +13,50 @@
   /* The drawing buffer is always 1920x1200; only the CSS box follows the window. */
   canvas { display: block; image-rendering: auto; max-width: 100%; max-height: 100%; }
   #hud { position: fixed; inset: 0; pointer-events: none; }
+  /* Nothing of the interface is created during a frame, so the panels are laid out once here. */
+  #hud .pan {
+    position: absolute; padding: 7px 11px; border: 1px solid #22364a; border-radius: 7px;
+    background: rgba(6, 12, 20, .74); font: 12px/1.5 Consolas, "Courier New", monospace;
+  }
+  #hud .left { left: 12px; bottom: 104px; width: 372px; }
+  #hud .right { right: 12px; top: 12px; min-width: 214px; }
+  #hud .mid {
+    left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 330px;
+    background: rgba(6, 12, 20, .93);
+  }
+  #hud .off, #hud.idle .pan, #hud.idle .build { visibility: hidden; }
+  #hud .ttl { color: #8fd3ff; letter-spacing: .04em; }
+  #hud .big { color: #eaf6ff; margin: 2px 0 4px; white-space: pre-wrap; }
+  #hud .row { display: flex; justify-content: space-between; gap: 12px; white-space: pre; }
+  #hud .lbl { color: #6f8ca3; }
+  #hud .val { color: #dbeefc; }
+  #hud .hint { color: #7ea8c4; white-space: pre-wrap; margin-top: 4px; }
+  #hud .barw { height: 6px; background: #14212e; border-radius: 3px; overflow: hidden; }
+  #hud .bar { height: 100%; width: 100%; }
+  #hud .fill { height: 100%; width: 0%; background: #58c4f0; }
+  #hud .dimv { color: #647d90; }
+  /* The build bar is the only part of the interface that takes the mouse. */
+  #hud .build {
+    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    pointer-events: auto; white-space: nowrap;
+  }
+  /* A row of pieces that wraps onto a second line when the window is narrow. */
+  #hud .btns { display: flex; flex-wrap: wrap; justify-content: center; max-width: 96vw; }
+  #hud .btn {
+    margin: 0 3px; padding: 4px 7px 5px; width: 76px; text-align: left; flex: 0 0 auto;
+    border: 1px solid #22364a; border-radius: 6px; background: rgba(8, 16, 26, .88);
+    color: #b9d5e8; font: 11px/1.3 Consolas, "Courier New", monospace; cursor: pointer;
+  }
+  #hud .btn .n { display: block; color: #dbeefc; }
+  #hud .btn .r { display: block; color: #6f8ca3; font-size: 10px; white-space: normal; }
+  #hud .btn.on { border-color: #6fc7f2; background: rgba(20, 48, 68, .92); }
+  #hud .btn.dim { opacity: .45; }
+  #hud .sel {
+    padding: 3px 9px; border: 1px solid #22364a; border-radius: 6px;
+    background: rgba(6, 12, 20, .74); color: #cfe3f2;
+    font: 12px/1.4 Consolas, "Courier New", monospace;
+  }
   #boot {
     position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
     padding: 14px 22px; border: 1px solid #2c4257; border-radius: 8px;
@@ -2258,6 +2302,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   const GX = L.GRID_X, GY = L.GRID_Y;
   const TPS = L.TPS;
   const WINDOW = 20;                 // level 3's rolling throughput window, in seconds
+  const DRAWS = 30;                  // the per frame draw call budget of plan 8 / acceptance R03
   const RING = 64;                   // one sample per second, so 64 s of history
   const cell = (x, y, z) => x + GX * (y + GY * z);
 
@@ -2392,7 +2437,8 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // Called once per tick by the caller that owns the clock (the page every frame, the tests every
   // step). It never allocates: everything it touches was made in state().
   function sample(sim) {
-    const v = state(sim), lv = LEVELS[v.idx];
+    const v = state(sim), lv = current(sim);
+    if (!lv) return v;                 // a sandbox scene has no goal to track
     const got = delivered(sim, lv.target.item);
     const p = lv.target.count > 0 ? got / lv.target.count : 0;
     if (p > v.best) v.best = p;
@@ -2409,13 +2455,15 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   }
 
   // 0..1, monotonic except for nothing: the value only ever follows the best count so far, and a
-  // rewind lowers the counters but not the best (K06).
-  function progress(sim) { return Math.min(1, state(sim).best); }
-  function won(sim) { return state(sim).goalTick >= 0; }
+  // rewind lowers the counters but not the best (K06). A sandbox scene has no level at all, so
+  // every reader here tolerates a state without one (the showcase and pressure worlds).
+  function current(sim) { const v = sim.lv; return v ? LEVELS[v.idx] : null; }
+  function progress(sim) { const v = sim.lv; return v ? Math.min(1, v.best) : 0; }
+  function won(sim) { const v = sim.lv; return !!v && !!LEVELS[v.idx] && v.goalTick >= 0; }
 
   // Every condition of the level, in the order the HUD lists them.
   function conditions(sim) {
-    const lv = LEVELS[state(sim).idx], v = state(sim);
+    const lv = current(sim) || LEVELS[1], v = state(sim);
     const out = [won(sim)];
     if (lv.id === 3) out.push(!v.hot, v.held === 1);
     return out;
@@ -2431,7 +2479,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // The settlement and __aether.stats() read the same object, so K08 really compares the
   // panel with the numbers behind it. Allocated on purpose: it is built on demand, not per frame.
   function statsOf(sim, extra) {
-    const lv = LEVELS[state(sim).idx], v = state(sim), s = sim.s, st = s.stats;
+    const lv = current(sim) || LEVELS[1], v = state(sim), s = sim.s, st = s.stats;
     const seconds = (v.goalTick >= 0 ? v.goalTick : sim.tick) / TPS;
     const per = new Int32Array(16);
     let buildings = 0;
@@ -2462,7 +2510,7 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       built: Math.round(st[D.ST.BUILT]), removed: Math.round(st[D.ST.REMOVED]),
       rewinds: extra ? extra.rewinds | 0 : 0,
       draws: extra ? extra.draws | 0 : 0,
-      maxDraws: L.MAX_PASSES,
+      maxDraws: DRAWS,
       won: won(sim) ? 1 : 0,
       hot: v.hot, held: v.held, rate: Math.round(v.rate * 10) / 10,
       progress: Math.round(progress(sim) * 1000) / 1000
@@ -2483,7 +2531,11 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
 
   // The HUD line: goal text, n / N, and the two sub conditions for level 3.
   function goalText(sim, out) {
-    const lv = LEVELS[state(sim).idx], v = state(sim);
+    const lv = current(sim), v = state(sim);
+    if (!lv) {
+      out.text = 'sandbox'; out.count = ''; out.pct = 0; out.sub = '';
+      return out;
+    }
     const got = Math.round(delivered(sim, lv.target.item));
     out.text = lv.goal;
     out.count = got + ' / ' + lv.target.count;
@@ -2527,12 +2579,13 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   }
 
   const LV = {
-    LEVELS: LEVELS, loadLevel: loadLevel, sample: sample, state: state, runLevel: runLevel,
+    LEVELS: LEVELS, current: current, loadLevel: loadLevel, sample: sample, state: state,
+    runLevel: runLevel,
     progress: progress, won: won, conditions: conditions,
     delivered: delivered, peakReactor: peakReactor, peakAny: peakAny,
     statsOf: statsOf, goalText: goalText, hasExtra: hasExtra,
     PANEL: PANEL, PANEL_LABEL: PANEL_LABEL,
-    WINDOW: WINDOW, RING: RING
+    WINDOW: WINDOW, RING: RING, DRAWS: DRAWS
   };
   AF.LEVEL = LV;
   if (typeof module !== 'undefined' && module.exports) module.exports = LV;
@@ -2855,6 +2908,16 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     this.last = 0;
   }
 
+  // Same writer into an array the caller owns, so reloading a level rewrites the island shell
+  // without allocating geometry. Overflow is reported instead of growing (see buildIsland).
+  function FixedBuilder(arr) {
+    this.arr = arr;
+    this.cap = (arr.length / VERT_FLOATS) | 0;
+    this.count = 0;
+    this.last = 0;
+    this.overflow = 0;
+  }
+
   // flatShade: the normal is computed from the triangle, so quad order matters (CCW)
   function tri(b, p0, p1, p2, m, aux) {
     const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
@@ -2865,7 +2928,14 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     const vs = [p0, p1, p2];
     for (let i = 0; i < 3; i++) {
       const p = vs[i];
-      b.v.push(p[0], p[1], p[2], m, nx, ny, nz, aux);
+      if (b.arr) {
+        if (b.count >= b.cap) { b.overflow = 1; continue; }
+        const o = b.count * VERT_FLOATS;
+        b.arr[o] = p[0]; b.arr[o + 1] = p[1]; b.arr[o + 2] = p[2]; b.arr[o + 3] = m;
+        b.arr[o + 4] = nx; b.arr[o + 5] = ny; b.arr[o + 6] = nz; b.arr[o + 7] = aux;
+      } else {
+        b.v.push(p[0], p[1], p[2], m, nx, ny, nz, aux);
+      }
       b.count++;
       b.last = b.count - 1;
     }
@@ -3154,8 +3224,13 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   // identical (no cracks) while still reading as hand hewn rock.
   // Materials: 5 grass on the deck, 4 rock on the cliffs, 11 pale stone on the underside.
   const ISLAND_TOP = 5, ISLAND_SIDE = 4, ISLAND_BOTTOM = 11;
-  function buildIsland(terrainH, gx, gy, perm) {
-    const b = new Builder();
+  // `out` (optional) is a Float32Array the caller owns, wide enough for the shell: the boot path
+  // leaves it out and gets an array of its own, a level reload passes one in and only has to
+  // report `count`. Heights are clamped to 1..4 by genWorld, so a shell never needs more than
+  // gx*gy*(12 + 24*4) vertices; render reserves twice the boot island, which is well above that
+  // for the worlds the page can show (measured: 14.7k boot, 15.8k for levels 1..3).
+  function buildIsland(terrainH, gx, gy, perm, out) {
+    const b = out ? new FixedBuilder(out) : new Builder();
     const solid = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < gx && y < gy &&
       z < terrainH[y * gx + x];
     const wob = (i, j, k) => perlin2(perm, i * 0.31 + k * 7.13, j * 0.29 - k * 3.71);
@@ -3205,7 +3280,8 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
         }
       }
     }
-    return { data: new Float32Array(b.v), count: b.count };
+    return out ? { data: out, count: b.count, overflow: b.overflow }
+      : { data: new Float32Array(b.v), count: b.count, overflow: 0 };
   }
 
   // ---- procedural noise (self contained, seeded) -------------------------------
@@ -4370,17 +4446,49 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     const specs = M.makePartSpecs();
     const comb = M.buildCombined(specs);
     const island = M.buildIsland(sim.s.terrainH, GX, GY, sim.s.noisePerm);
-    const geom = new Float32Array(comb.data.length + island.data.length);
+    // The shell is rebuilt whenever the world is replaced (a level load), so reserve room for it
+    // instead of shipping a new buffer: twice the boot island is well over what any of the
+    // worlds needs (mesh.js keeps the heights at 1..4).
+    const islandCap = island.count * 2;
+    const islandBuf = new Float32Array(islandCap * M.VERT_FLOATS);
+    islandBuf.set(island.data);
+    const geom = new Float32Array(comb.data.length + islandBuf.length);
     geom.set(comb.data, 0);
-    geom.set(island.data, comb.data.length);
+    geom.set(islandBuf, comb.data.length);
     const tex = M.genTextures(20261208);
     return {
       geom: geom, index: comb.index, base: comb.base, stride: comb.stride,
       islandBase: comb.stride * comb.parts, islandCount: island.count,
+      islandBuf: islandBuf, islandCap: islandCap,
       islandVerts: island.data.length / M.VERT_FLOATS,
       textures: tex.list, perm: tex.perm,
       simUpload: sim.s.simUpload            // the per tick upload the GPU field reads
     };
+  }
+
+  // Content fingerprint of a shell, so a test can prove the buffer follows terrainH without
+  // mapping a storage buffer back to the CPU. Strided because it only has to change when the
+  // shell changes.
+  function islandStamp(arr, count) {
+    let h = 2166136261;
+    const n = count * M.VERT_FLOATS;
+    for (let i = 0; i < n; i += 7) h = Math.imul(h ^ (arr[i] * 4096), 16777619);
+    return ((h >>> 0) * 1048576 + count) % 4294967296;
+  }
+
+  // Rebuild and re-upload the island shell after the world was replaced (level load, scripted
+  // terrain edit). Never called from the frame loop, and it allocates nothing: mesh.js writes
+  // into the reserved array. Returns the new vertex count, or 0 when the shell does not fit.
+  function refreshIsland(ren) {
+    const s = ren.store;
+    const r = M.buildIsland(s.terrainH, GX, GY, s.noisePerm, ren.islandBuf);
+    if (r.overflow || r.count > ren.islandCap) return 0;
+    // The fifth argument counts elements, not bytes - the same form the instance uploads below use.
+    ren.gpu.device.queue.writeBuffer(ren.gpu.geomBuf, ren.islandBase * M.VERT_FLOATS * 4,
+      r.data, 0, r.count * M.VERT_FLOATS);
+    ren.islandCount = r.count;
+    ren.islandHash = islandStamp(r.data, r.count);
+    return r.count;
   }
 
   // Which parts let the GPU field set their emissive instead of the CPU: 1 = fluid glow,
@@ -4413,6 +4521,8 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       nParts: 0, nItems: 0, nClouds: 0, nGhost: 0,
       ghostOn: 0, ghostCell: -1, ghostKind: 0, ghostRot: 0, ghostTintOk: -1,
       islandCount: assets.islandCount, islandBase: assets.islandBase,
+      islandBuf: assets.islandBuf, islandCap: assets.islandCap,
+      islandHash: islandStamp(assets.islandBuf, assets.islandCount),
       // The cut sits above the brightest cloud sea puff (~1.5 linear) and below every emissive
       // part, so a large bright background cannot add a screen wide veil over the island.
       sunI: 3.40, exposure: 0.95, shadowOn: 1, bloomOn: 1, bloomCut: 1.70, bloomSpread: 2.6,
@@ -4758,10 +4868,313 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
 
   const RENDER = {
     makeAssets: makeAssets, attach: attach, frame: frame, snapshotPrev: snapshotPrev,
+    refreshIsland: refreshIsland, islandStamp: islandStamp,
     setGhostTint: setGhostTint, BASE_Z: BASE_Z, ITEM_LIFT: ITEM_LIFT
   };
   AF.RENDER = RENDER;
   if (typeof module !== 'undefined' && module.exports) module.exports = RENDER;
+})();
+
+/* ---- src/hud.js ---- */
+(function () {
+  'use strict';
+  // The interface (plan 13): the goal panel, the dashboard, the build bar, the settlement panel
+  // and the status line. Every node the interface will ever own is created here, at boot, and the
+  // frame loop only ever replaces a text, a class or a bar width (Z05).
+  //
+  // Z05 counts the writes: one counter per node, bucketed on an aligned second, so what a test
+  // reads is "how many times was this node written inside one second". A write that would repeat
+  // the text that is already there is skipped, which keeps the count below the ceiling even when
+  // a value sits still.
+  const AF = globalThis.AF, L = AF.LAYOUT, D = AF.DEFS, LV = AF.LEVEL;
+  const K = D.K, ITEM = D.ITEM, FLUID = D.FLUID;
+
+  // Short item and fluid names, indexed by their constant, so a recipe line stays short enough
+  // to sit under a button.
+  const IN = ['-', 'ore', 'plate', 'core'];
+  const FL = ['-', 'cloud water', 'aether'];
+  // The button line uses the one letter names, the panel and the tooltip use the long ones.
+  const IN1 = ['-', 'O', 'P', 'C'];
+  const FL1 = ['-', 'A', 'W'];
+
+  // ---- the write counter (Z05) --------------------------------------------------
+  const cells = Object.create(null);      // id -> { el, text, n, tot }
+  const order = [];                       // ids in creation order
+  let bucket = -1, maxPerSec = 0, total = 0;
+
+  // Fold the running bucket into the maximum and start a new one. Called on every update and
+  // whenever a test reads the counters, so a bucket is never longer than a second.
+  function closeBucket(now) {
+    const b = Math.floor(now / 1000);
+    if (b === bucket) return;
+    bucket = b;
+    for (let i = 0; i < order.length; i++) {
+      const c = cells[order[i]];
+      if (c.n > c.max) c.max = c.n;
+      if (c.n > maxPerSec) maxPerSec = c.n;
+      c.n = 0;
+    }
+  }
+
+  function add(doc, tag, cls, parent, id) {
+    const el = doc.createElement(tag);
+    if (cls) el.className = cls;
+    if (parent) parent.appendChild(el);
+    if (id) { cells[id] = { el: el, text: '', n: 0, tot: 0, max: 0 }; order.push(id); }
+    return el;
+  }
+
+  function setText(id, text) {
+    const c = cells[id];
+    if (!c || c.text === text) return 0;
+    c.text = text;
+    c.el.textContent = text;
+    c.n++; c.tot++; total++;
+    return 1;
+  }
+
+  function writes() {
+    closeBucket(typeof performance !== 'undefined' ? performance.now() : 0);
+    const per = Object.create(null);
+    let worst = '', worstN = 0;
+    for (let i = 0; i < order.length; i++) {
+      const c = cells[order[i]];
+      per[order[i]] = c.tot;
+      // the bucket still open is a window of under a second, so its running count counts too
+      if (c.n > c.max) c.max = c.n;
+      if (c.max > worstN) { worstN = c.max; worst = order[i]; }
+    }
+    return { total: total, maxPerSec: maxPerSec, worst: worst, worstPerSec: worstN,
+      nodes: order.length, per: per };
+  }
+
+  function resetWrites() {
+    total = 0; maxPerSec = 0; bucket = -1;
+    for (let i = 0; i < order.length; i++) {
+      const c = cells[order[i]];
+      c.n = 0; c.tot = 0; c.max = 0;
+    }
+  }
+
+  // ---- recipe lines -------------------------------------------------------------
+  // The button subtitle is the live recipe, not a hand written string: what the building takes,
+  // what it makes and how long a cycle takes. Machines with a heat budget also show the cut out.
+  function recipeOf(kind) {
+    const r = D.RECIPE[kind];
+    if (!r) return { in: 0, out: 0 };
+    return r;
+  }
+  // The key a button answers to (Q and E cycle the whole bar, so the last pieces have no digit).
+  const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '', '', '', ''];
+
+  function recipeText(kind) {
+    if (kind === K.BELT || kind === K.RAMP || kind === K.BELT_EL) return 'moves items';
+    if (kind === K.PIPE) return 'carries fluid';
+    if (kind === K.LIFT) return 'up one level';
+    if (kind === K.CHUTE) return 'drops one level';
+    if (kind === K.SPLITTER) return 'splits the line';
+    if (kind === K.MERGER) return 'joins two lines';
+    if (kind === K.PORTAL) return 'delivers items';
+    const r = recipeOf(kind);
+    if (!r) return 'no recipe';
+    let a = r.inAN > 0 ? r.inAN + IN1[r.inA] : '';
+    if (r.fluid) a += (a ? '+' : '') + (r.fluidN > 0 ? r.fluidN : '') + FL1[r.fluid];
+    if (!a) a = 'free';
+    const out = r.out ? r.outN + IN1[r.out] : '-';
+    const h = D.HEAT[kind];
+    return a + '->' + out + (r.cycle ? ' ' + Math.round(r.cycle / L.TPS * 10) / 10 + 's' : '') +
+      (h && h.over ? ' <' + h.over + 'C' : '');
+  }
+
+  // ---- build --------------------------------------------------------------------
+  // opts: { palette: [kind x 14], names: [14], reasons: [...], onPick(i) }
+  function create(doc, opts) {
+    const root = doc.getElementById('hud');
+    const boot = doc.getElementById('boot');
+    cells.status = { el: boot, text: boot.textContent, n: 0, tot: 0, max: 0 };
+    order.push('status');
+
+    // Left, above the build bar: the goal of the level and what to do about it.
+    const goal = add(doc, 'div', 'pan left off', root);
+    add(doc, 'div', 'ttl', goal, 'goal.title');
+    add(doc, 'div', 'big', goal, 'goal.text');
+    const barWrap = add(doc, 'div', 'barw', goal);
+    const bar = add(doc, 'div', 'bar', barWrap);
+    const fill = add(doc, 'div', 'fill', bar);
+    add(doc, 'div', 'row', goal, 'goal.count');
+    add(doc, 'div', 'row', goal, 'goal.sub');
+    add(doc, 'div', 'hint', goal, 'goal.teach');
+
+    // Right: the dashboard. The label of a row is static, only its value node is ever written.
+    const dash = add(doc, 'div', 'pan right off', root);
+    add(doc, 'div', 'ttl', dash, 'dash.title');
+    const rowIds = ['dash.items', 'dash.cpu', 'dash.gpu', 'dash.draw', 'dash.inst', 'dash.tick'];
+    const rowLabels = ['delivered', 'cpu frame', 'gpu frame', 'draw calls', 'instances', 'ticks'];
+    const rowEl = [];
+    for (let i = 0; i < rowIds.length; i++) {
+      const row = add(doc, 'div', 'row', dash);
+      add(doc, 'span', 'lbl', row).textContent = rowLabels[i];
+      rowEl.push(add(doc, 'span', 'val', row, rowIds[i]));
+    }
+    const gpuEl = rowEl[2];
+
+    // Bottom: the 14 pieces. Clicking one selects it exactly like the number keys do (S05).
+    const bar2 = add(doc, 'div', 'build', root);
+    const btnRow = add(doc, 'div', 'btns', bar2);
+    const buttons = [], subs = [];
+    for (let i = 0; i < opts.palette.length; i++) {
+      const kind = opts.palette[i];
+      const b = add(doc, 'button', 'btn', btnRow);
+      b.type = 'button';
+      add(doc, 'span', 'n', b).textContent = (KEYS[i] ? KEYS[i] + '  ' : '') + opts.names[i];
+      subs.push(add(doc, 'span', 'r', b, 'btn.' + i));
+      subs[i].textContent = recipeText(kind);
+      buttons.push(b);
+      b.addEventListener('click', (function (n) {
+        return function () { if (opts.onPick) opts.onPick(n); };
+      })(i));
+    }
+    const sel = add(doc, 'div', 'sel', bar2, 'build.sel');
+
+    // Middle: the settlement panel, one fixed row per statistics field (K08).
+    const panel = add(doc, 'div', 'pan mid off', root);
+    add(doc, 'div', 'ttl', panel, 'panel.title');
+    const prow = [];
+    for (let i = 0; i < LV.PANEL.length; i++) {
+      const row = add(doc, 'div', 'row', panel);
+      add(doc, 'span', 'lbl', row).textContent = LV.PANEL_LABEL[LV.PANEL[i]];
+      prow.push(add(doc, 'span', 'val', row, 'panel.' + i));
+    }
+    add(doc, 'div', 'hint', panel, 'panel.hint');
+
+    return {
+      doc: doc, root: root, panels: [goal, dash], panelCls: ['pan left', 'pan right'],
+      bar: bar, fill: fill,
+      buttons: buttons, subs: subs, sel: sel, panel: panel, prow: prow, gpuEl: gpuEl,
+      goalOut: { text: '', count: '', pct: 0, sub: '' },
+      slot: 0, shown: 0, panelShown: 0, rewinds: 0,
+      // 30 s window of delivered items and the real tick rate, both sampled once a second
+      ring: new Float32Array(32), ringAt: 0, lastSec: -1, rate: 0,
+      tickMark: 0, tickMarkSec: 0, tickRate: 0, gpuMs: 0, lastStats: null
+    };
+  }
+
+  function show(hud, on) {
+    hud.shown = on ? 1 : 0;
+    for (let i = 0; i < hud.panels.length; i++) {
+      hud.panels[i].className = hud.panelCls[i] + (on ? '' : ' off');
+    }
+    hud.root.className = on ? '' : 'idle';
+  }
+
+  // ---- per update (4 Hz) --------------------------------------------------------
+  // c: { sim, ren, api, fps, cpuAvg, cpuP50, cpuP95, rewinding, rewindTicks, reason, reasons,
+  //      rot, shift, bp, ghost }
+  function update(hud, c) {
+    const sim = c.sim, s = sim.s;
+    closeBucket(typeof performance !== 'undefined' ? performance.now() : 0);
+
+    // goal block: a sandbox scene (the showcase and pressure worlds) has no level, so the panel
+    // stays hidden and only the dashboard runs.
+    const lv = LV.current(sim);
+    hud.panels[0].className = hud.panelCls[0] + (lv ? '' : ' off');
+    if (lv) {
+      setText('goal.title', 'Level ' + lv.id + ' - ' + lv.name);
+      setText('goal.text', lv.goal);
+      setText('goal.teach', lv.teach.join('\n'));
+    } else {
+      setText('goal.title', 'Sandbox - ' + c.scene);
+      setText('goal.text', '');
+      setText('goal.teach', '');
+    }
+    LV.goalText(sim, hud.goalOut);
+    setText('goal.count', hud.goalOut.count + (lv ? '   ' + hud.goalOut.pct + ' %' : ''));
+    setText('goal.sub', hud.goalOut.sub);
+    hud.fill.style.width = hud.goalOut.pct + '%';
+
+    // one second of history for the two rates the dashboard shows
+    const sec = (sim.tick / L.TPS) | 0;
+    if (sec !== hud.lastSec) {
+      const st = s.stats;
+      hud.lastSec = sec;
+      hud.ring[hud.ringAt] = st[D.ST.DEL_ORE] + st[D.ST.DEL_PLATE] + st[D.ST.DEL_CORE];
+      hud.ringAt = (hud.ringAt + 1) & 31;
+      const ago = hud.ring[(hud.ringAt + 32 - 30) & 31];
+      hud.rate = Math.max(0, hud.ring[hud.ringAt === 0 ? 31 : hud.ringAt - 1] - ago) * 60 / 30;
+      if (sec >= 1) {
+        hud.tickRate = (sim.tick - hud.tickMark) / (sec - hud.tickMarkSec || 1);
+        hud.tickMark = sim.tick; hud.tickMarkSec = sec;
+      }
+    }
+    setText('dash.title', (lv ? 'Level ' + lv.id : c.scene) + '   ' +
+      (c.fps || 0).toFixed(0) + ' fps');
+    setText('dash.items', hud.rate.toFixed(1) + ' /min');
+    setText('dash.cpu', c.cpuP50.toFixed(2) + ' / ' + c.cpuP95.toFixed(2) + ' ms');
+    setText('dash.gpu', hud.gpuMs > 0 ? hud.gpuMs.toFixed(2) + ' ms' : 'not measured');
+    setText('dash.draw', c.draws + ' / ' + LV.DRAWS);
+    setText('dash.inst', '' + c.instances);
+    setText('dash.tick', hud.tickRate.toFixed(1) + ' /s');
+
+    // build bar: which piece is held, and whether the rule allows it right here
+    for (let i = 0; i < hud.buttons.length; i++) {
+      const want = 'btn' + (i === hud.slot ? ' on' : '') +
+        (c.reasons && i === hud.slot && c.reason !== 0 ? ' dim' : '');
+      if (hud.buttons[i].className !== want) hud.buttons[i].className = want;
+    }
+    setText('build.sel', (c.shift ? 'shift-click removes' : c.names[hud.slot] + '  rot ' + c.rot) +
+      c.bp + '   -> ' + c.reasons[c.reason] + c.cell);
+
+    // settlement: the panel is filled the moment every condition of the level is met, and then
+    // kept current because the world keeps running behind it.
+    if (LV.won(sim)) setPanel(hud, c);
+  }
+
+  // The settlement panel (K08 reads the same object through __aether.stats()).
+  function setPanel(hud, c) {
+    const st = c.stats;
+    if (!st) return;
+    hud.lastStats = st;
+    hud.panelShown = 1;
+    hud.panel.className = 'pan mid';
+    setText('panel.title', 'Level ' + st.level + ' cleared - ' + st.name);
+    for (let i = 0; i < LV.PANEL.length; i++) {
+      setText('panel.' + i, '' + st[LV.PANEL[i]]);
+    }
+    setText('panel.hint', c.hint || 'Enter next level');
+  }
+
+  function hidePanel(hud) {
+    hud.panelShown = 0;
+    hud.panel.className = 'pan mid off';
+  }
+
+  // Test hooks: the counters, and the two things a test needs to reach without a mouse.
+  function hooks(hud) {
+    return {
+      writes: writes, reset: resetWrites,
+      slot: function () { return hud.slot; },
+      pick: function (i) { hud.slot = i | 0; return hud.slot; },
+      buttonCount: function () { return hud.buttons.length; },
+      buttonLabel: function (i) { return hud.buttons[i | 0].textContent; },
+      recipe: function (i) { return hud.subs[i | 0].textContent; },
+      text: function (id) { const c = cells[id]; return c ? c.text : ''; },
+      panelText: function (i) { const c = cells['panel.' + (i | 0)]; return c ? c.text : ''; },
+      panelKey: function (i) { return LV.PANEL[i | 0]; },
+      panelFields: function () { return LV.PANEL.join(','); },
+      panelShown: function () { return hud.panelShown; },
+      visible: function () { return hud.shown; },
+      cellIds: function () { return order.join(','); },
+      addRewind: function (n) { hud.rewinds += n | 0; return hud.rewinds; }
+    };
+  }
+
+  const HUD = {
+    create: create, update: update, show: show, setPanel: setPanel, hidePanel: hidePanel,
+    hooks: hooks, writes: writes, resetWrites: resetWrites, setText: setText,
+    recipeText: recipeText
+  };
+  AF.HUD = HUD;
+  if (typeof module !== 'undefined' && module.exports) module.exports = HUD;
 })();
 
 /* ---- src/main.js ---- */
@@ -4820,6 +5233,32 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       return BP.paste(sim, x, y, z, turn === undefined ? undefined : (turn | 0), 1);
     },
 
+    // Level hooks (K05, K08, S06): which level is loaded, whether it is cleared, the settlement
+    // numbers the panel shows, and a way to change level without reloading the page.
+    level: 0,
+    levelInfo: function () {
+      const lv = sim ? LV.current(sim) : null;
+      return lv ? { id: lv.id, name: lv.name, goal: lv.goal, limit: lv.limit,
+        target: lv.target.count, extra: lv.extra.length } : null;
+    },
+    progress: function () { return sim ? LV.progress(sim) : 0; },
+    won: function () { return sim ? LV.won(sim) ? 1 : 0 : 0; },
+    conditions: function () { return sim ? LV.conditions(sim).join(',') : ''; },
+    stats: function () {
+      if (!sim || !LV.current(sim)) return null;
+      return LV.statsOf(sim, { rewinds: hud ? hud.rewinds : 0, draws: ren ? ren.drawsLast : 0 });
+    },
+    loadLevel: function (n) { return doLoadLevel(n); },
+    // The island shell in the geometry buffer: how wide it is, how much of it is in use and a
+    // fingerprint of its contents, so a test can prove a level load replaced it (S06/S07).
+    island: function () {
+      return ren ? { count: ren.islandCount, cap: ren.islandCap, hash: ren.islandHash } : null;
+    },
+    // Run the live world forward without drawing (K08 needs a finished level inside the page).
+    // ops uses the same seven fields SIM.runOps takes, keyed on the absolute tick; the loop stops
+    // as soon as every condition of the level is met. Returns the tick it stopped at.
+    fastForward: function (n, ops) { return fastForward(n | 0, ops); },
+
     // Test hooks: world to canvas pixels and canvas NDC to a build cell. Both allocate a
     // string, which is fine because the frame path never calls them.
     project: function (x, y, z) {
@@ -4839,14 +5278,17 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   };
   globalThis.__aether = api;
 
-  let sim = null, cam = null, gpu = null, ren = null;
+  let sim = null, cam = null, gpu = null, ren = null, hud = null;
+  const HUD = AF.HUD;                  // src/hud.js: goal, dashboard, build bar, settlement
   const ray = new Float32Array(6);
   const mouse = { nx: 0, ny: 0, has: false, drag: 0, lx: 0, ly: 0 };
   let slot = 0, rot = 0, reason = 0, shiftKey = false;
   const BP = AF.BLUEPRINT;              // src/blueprint.js: select, rotate, paste a block
+  const LV = AF.LEVEL;                  // src/level.js: goals, progress and the settlement numbers
   const ghostXYZ = new Int32Array(3);   // placement cell of the ghost, for the paste anchor
   let bpAnchor = -1;                    // first corner of a selection, -1 while marking
   let acc = 0, last = 0, gameT = 0, hudAt = 0, fpsAt = 0, framesMark = 0, fps = 0;
+  const HUD_PERIOD = 250;              // the interface clock: 4 Hz (acceptance Z05)
   // Hold Z runs the world backwards (plan 9.1). REWIND_RATE is in game ticks per real tick, so 9
   // means a little over nine times realtime: the acceptance gate is 8x and the measurement of a
   // two second hold carries up to one frame of phase error, so the design speed sits above it. A
@@ -4857,7 +5299,11 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
   const RING = 256, ring = new Float32Array(RING), sorted = new Float32Array(RING);
   let ringAt = 0, ringFill = 0;
 
-  function show(text) { if (boot) boot.textContent = text; }
+  // The status line is a HUD node too, so its writes are counted with every other one (Z05).
+  function show(text) {
+    if (hud) HUD.setText('status', text);
+    else if (boot) boot.textContent = text;
+  }
 
   // Fixed drawing buffer regardless of devicePixelRatio (spec section 3).
   function fit() {
@@ -4867,6 +5313,67 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     const scale = Math.min(window.innerWidth / w, window.innerHeight / h);
     canvas.style.width = Math.round(w * scale) + 'px';
     canvas.style.height = Math.round(h * scale) + 'px';
+  }
+
+  // ---- levels (M5) ---------------------------------------------------------------
+  // Load one of the levels: the world, the camera, the clock and the interface all start over.
+  // The warm-up runs the world a little so the first frame is not an empty island.
+  function doLoadLevel(n) {
+    if (!sim) return 0;
+    const lv = LV.loadLevel(sim, n | 0);
+    api.level = lv.id;
+    gameT = 0; acc = 0;
+    if (hud) {
+      HUD.hidePanel(hud);
+      hud.rewinds = 0; hud.lastSec = -1; hud.ringAt = 0; hud.rate = 0;
+      hud.tickMark = 0; hud.tickMarkSec = 0;
+      hud.tickRate = 0;
+    }
+    if (cam) {
+      cam.tx = lv.cam.tx; cam.ty = lv.cam.ty; cam.tz = lv.cam.tz;
+      cam.dist = lv.cam.dist; cam.yaw = lv.cam.yaw; cam.pitch = lv.cam.pitch;
+      cam.sTx = cam.tx; cam.sTy = cam.ty; cam.sYaw = cam.yaw; cam.sPitch = cam.pitch;
+      cam.sDist = cam.dist;
+    }
+    rewindHeld = 0; rewinding = 0; rewindTicks = 0; rAcc = 0;
+    if (ren) AF.RENDER.refreshIsland(ren);   // the shell is terrain geometry, so it follows the level
+    AF.FIELD.upload(gpu.field, sim.s);
+    return lv.id;
+  }
+
+  // The scripted ops of tests/scripts/*.js applied to the live world, tick by tick, with no
+  // rendering in between. Terrain ops rebuild the topology the way SIM.runOps does.
+  function fastForward(n, ops) {
+    const S = AF.SIM, G = AF.GRID;
+    let shaped = 0;
+    for (let t = 0; t < n; t++) {
+      const tick = sim.tick + 1;
+      let terrain = 0;
+      if (ops) {
+        for (let i = 0; i < ops.length; i++) {
+          const o = ops[i];
+          // The script counts ticks from the level load, the page clock does not stop between the
+          // load and this call, so the first round takes every op that is already due (in script
+          // order) instead of matching one tick exactly.
+          if (t === 0 ? o[0] > tick : o[0] !== tick) continue;
+          const what = o[1], x = o[2], y = o[3], z = o[4], arg = o[5], arg2 = o[6];
+          if (what === S.OP.FLATTEN) { G.flatten(sim.s, x, y, arg, arg2, z); terrain = 1; }
+          else if (what === S.OP.TAG) { sim.s.terrainTag[y * L.GRID_X + x] = arg; terrain = 1; }
+          else if (what === S.OP.BUILD) S.pushCommand(sim, S.CMD.BUILD, D.cellOf(x, y, z), (arg2 << 4) | arg);
+          else if (what === S.OP.REMOVE) S.pushCommand(sim, S.CMD.REMOVE, D.cellOf(x, y, z), 0);
+        }
+      }
+      if (terrain) { G.rebuildTopology(sim.s); shaped = 1; }
+      S.step(sim);
+      LV.sample(sim);
+      const c = LV.conditions(sim);
+      let all = true;
+      for (let i = 0; i < c.length; i++) if (!c[i]) all = false;
+      if (all && LV.won(sim)) break;
+    }
+    if (shaped && ren) AF.RENDER.refreshIsland(ren);
+    AF.FIELD.upload(gpu.field, sim.s);
+    return sim.tick;
   }
 
   // ---- the showcase world (M2) -------------------------------------------------
@@ -5054,6 +5561,8 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
         updateGhost();
         if (ren.ghostCell >= 0 && !rewinding) AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, ren.ghostCell, 0);
       } else if (code === 'KeyZ') { if (!rewindHeld) rewindTicks = 0; rewindHeld = 1; }
+      // Enter walks on to the next level once this one is cleared (plan 13).
+      else if (code === 'Enter') { if (LV.won(sim)) doLoadLevel((api.level % 3) + 1); }
       else if (code.indexOf('Digit') === 0) {
         const n = Number(code.charAt(5));
         if (n >= 1 && n <= 9) slot = n - 1;
@@ -5100,23 +5609,46 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
     return '';
   }
 
+  // The object the HUD reads. Filled in place so the 4 Hz update allocates nothing either; the
+  // only allocation left in the interface is the statistics object of a finished level.
+  const hudCtx = {
+    sim: null, scene: '', fps: 0, cpuP50: 0, cpuP95: 0, draws: 0, instances: 0,
+    reason: 0, reasons: REASONS, names: NAMES, rot: 0, shift: false, bp: '', cell: '',
+    stats: null, hint: 'Enter next level'
+  };
+
   function updateHud(now) {
     let sum = 0;
     for (let i = 0; i < ringFill; i++) sum += ring[i];
+    const avg = sum / (ringFill || 1);
     api.cpuP95 = percentile(0.95);
-    show('Aether Forge ' + api.version + '   ' + fps.toFixed(0) + ' fps   cpu ' +
-      (sum / (ringFill || 1)).toFixed(2) + ' / p95 ' + api.cpuP95.toFixed(2) +
-      ' ms   draw ' + ren.drawsLast + '\n' +
+    hudCtx.sim = sim;
+    hudCtx.scene = api.scene;
+    hudCtx.fps = fps;
+    hudCtx.cpuP50 = percentile(0.50);
+    hudCtx.cpuP95 = api.cpuP95;
+    hudCtx.draws = ren.drawsLast;
+    hudCtx.instances = ren.nParts + ren.nItems + ren.nClouds + ren.islandCount;
+    hudCtx.reason = reason;
+    hudCtx.rot = rot;
+    hudCtx.shift = shiftKey;
+    hudCtx.bp = bpText();
+    hudCtx.cell = cellText();
+    hudCtx.stats = LV.won(sim) ? LV.statsOf(sim, { rewinds: hud.rewinds, draws: ren.drawsLast }) : null;
+    hud.slot = slot;                      // the highlight follows the keyboard as well as the mouse
+    if (hud) HUD.update(hud, hudCtx);
+    show('Aether Forge ' + api.version + '   ' + api.scene + '   ' + fps.toFixed(0) + ' fps' +
+      '   cpu ' + avg.toFixed(2) + ' / p50 ' + hudCtx.cpuP50.toFixed(2) + ' / p95 ' +
+      api.cpuP95.toFixed(2) + ' ms   draw ' + ren.drawsLast + '\n' +
       'tick ' + sim.tick + ' (' + (sim.tick / L.TPS).toFixed(1) + ' s)   items ' + api.items +
       '   machines ' + sim.s.listCount[2] + '   nets ' + sim.s.netCount[0] +
       '   passes ' + sim.passesLast +
       (rewinding ? '   REWIND -' + (rewindTicks / L.TPS).toFixed(1) + ' s of ' +
         ((sim.tick - AF.SIM.rewindFloor(sim)) / L.TPS).toFixed(0) : '') + '\n' +
-      (shiftKey ? 'shift-click removes' : NAMES[slot] + '  rot ' + rot) + bpText() +
-      '   -> ' + REASONS[reason] + cellText() + '\n' +
-      'right drag orbit   middle drag pan   wheel zoom   1-9 / Q E select   R rotate   ' +
-      'B blueprint   shift-click remove   X remove   V shadows   Z rewind');
-    hudAt = now;
+      NAMES[slot] + '  rot ' + rot + bpText() + '   -> ' + REASONS[reason] + cellText() + '\n' +
+      'right drag orbit   middle drag pan   wheel zoom   1-0 / Q E select   R rotate\n' +
+      'B blueprint   X remove   shift-click removes   V shadows   Z rewind   M sound   ' +
+      'Enter next level');
   }
 
   // ---- frame -------------------------------------------------------------------
@@ -5151,10 +5683,15 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       }
       acc = 0;
     } else {
-      if (rewinding) { rewinding = 0; rAcc = 0; acc = 0; }   // released: carry nothing over
+      if (rewinding) {
+        // Released: carry nothing over. One hold counts once in the settlement panel (K08).
+        if (rewindTicks > 0 && hud) hud.rewinds++;
+        rewinding = 0; rAcc = 0; acc = 0;
+      }
       while (acc >= DT) {
         AF.RENDER.snapshotPrev(ren);
         AF.SIM.step(sim);
+        LV.sample(sim);                          // goal progress, peak temperature, throughput
         AF.FIELD.upload(gpu.field, sim.s);     // one writeBuffer of the boundary conditions (G05)
         acc -= DT;
       }
@@ -5178,7 +5715,13 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       fps = (api.frames - framesMark) / ((now - fpsAt) * 0.001);
       fpsAt = now; framesMark = api.frames;
     }
-    if (now - hudAt >= 250) updateHud(now);
+    // The interface runs on its own 4 Hz clock, anchored instead of reset, so a fast frame never
+    // squeezes a fifth update into the same second (Z05 counts writes per node per second).
+    if (now - hudAt >= HUD_PERIOD) {
+      hudAt += HUD_PERIOD;
+      if (now - hudAt >= HUD_PERIOD) hudAt = now;   // a long stall: catch up by skipping, not twice
+      updateHud(now);
+    }
     requestAnimationFrame(frame);
   }
 
@@ -5210,8 +5753,12 @@ fn csEmit(@builtin(global_invocation_id) gid : vec3u) {
       const warm = scene === 'pressure' ? 2400 : 600;
       for (let i = 0; i < warm; i++) AF.SIM.step(sim);
       bindInput();
-      api.debug = { ren: ren, cam: cam, gpu: gpu, sim: sim };
+      // The interface exists once the world does: every node it will ever own is made here.
+      hud = HUD.create(document, { palette: PALETTE, names: NAMES, onPick: function (i) { slot = i; } });
+      HUD.show(hud, 1);
+      api.debug = { ren: ren, cam: cam, gpu: gpu, sim: sim, hud: hud };
       api.field = AF.FIELD.hooks(gpu.field, sim);   // acceptance probes (docs/acceptance.md G/Z)
+      api.hud = HUD.hooks(hud);                     // Z05 counters, K05/K08 panel reads
       api.gpu = 'ok';
       if (boot && boot.classList) boot.classList.add('live');
       last = performance.now();

@@ -13,6 +13,50 @@
   /* The drawing buffer is always 1920x1200; only the CSS box follows the window. */
   canvas { display: block; image-rendering: auto; max-width: 100%; max-height: 100%; }
   #hud { position: fixed; inset: 0; pointer-events: none; }
+  /* Nothing of the interface is created during a frame, so the panels are laid out once here. */
+  #hud .pan {
+    position: absolute; padding: 7px 11px; border: 1px solid #22364a; border-radius: 7px;
+    background: rgba(6, 12, 20, .74); font: 12px/1.5 Consolas, "Courier New", monospace;
+  }
+  #hud .left { left: 12px; bottom: 104px; width: 372px; }
+  #hud .right { right: 12px; top: 12px; min-width: 214px; }
+  #hud .mid {
+    left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 330px;
+    background: rgba(6, 12, 20, .93);
+  }
+  #hud .off, #hud.idle .pan, #hud.idle .build { visibility: hidden; }
+  #hud .ttl { color: #8fd3ff; letter-spacing: .04em; }
+  #hud .big { color: #eaf6ff; margin: 2px 0 4px; white-space: pre-wrap; }
+  #hud .row { display: flex; justify-content: space-between; gap: 12px; white-space: pre; }
+  #hud .lbl { color: #6f8ca3; }
+  #hud .val { color: #dbeefc; }
+  #hud .hint { color: #7ea8c4; white-space: pre-wrap; margin-top: 4px; }
+  #hud .barw { height: 6px; background: #14212e; border-radius: 3px; overflow: hidden; }
+  #hud .bar { height: 100%; width: 100%; }
+  #hud .fill { height: 100%; width: 0%; background: #58c4f0; }
+  #hud .dimv { color: #647d90; }
+  /* The build bar is the only part of the interface that takes the mouse. */
+  #hud .build {
+    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    pointer-events: auto; white-space: nowrap;
+  }
+  /* A row of pieces that wraps onto a second line when the window is narrow. */
+  #hud .btns { display: flex; flex-wrap: wrap; justify-content: center; max-width: 96vw; }
+  #hud .btn {
+    margin: 0 3px; padding: 4px 7px 5px; width: 76px; text-align: left; flex: 0 0 auto;
+    border: 1px solid #22364a; border-radius: 6px; background: rgba(8, 16, 26, .88);
+    color: #b9d5e8; font: 11px/1.3 Consolas, "Courier New", monospace; cursor: pointer;
+  }
+  #hud .btn .n { display: block; color: #dbeefc; }
+  #hud .btn .r { display: block; color: #6f8ca3; font-size: 10px; white-space: normal; }
+  #hud .btn.on { border-color: #6fc7f2; background: rgba(20, 48, 68, .92); }
+  #hud .btn.dim { opacity: .45; }
+  #hud .sel {
+    padding: 3px 9px; border: 1px solid #22364a; border-radius: 6px;
+    background: rgba(6, 12, 20, .74); color: #cfe3f2;
+    font: 12px/1.4 Consolas, "Courier New", monospace;
+  }
   #boot {
     position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
     padding: 14px 22px; border: 1px solid #2c4257; border-radius: 8px;

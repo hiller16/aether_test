@@ -40,17 +40,49 @@
     const specs = M.makePartSpecs();
     const comb = M.buildCombined(specs);
     const island = M.buildIsland(sim.s.terrainH, GX, GY, sim.s.noisePerm);
-    const geom = new Float32Array(comb.data.length + island.data.length);
+    // The shell is rebuilt whenever the world is replaced (a level load), so reserve room for it
+    // instead of shipping a new buffer: twice the boot island is well over what any of the
+    // worlds needs (mesh.js keeps the heights at 1..4).
+    const islandCap = island.count * 2;
+    const islandBuf = new Float32Array(islandCap * M.VERT_FLOATS);
+    islandBuf.set(island.data);
+    const geom = new Float32Array(comb.data.length + islandBuf.length);
     geom.set(comb.data, 0);
-    geom.set(island.data, comb.data.length);
+    geom.set(islandBuf, comb.data.length);
     const tex = M.genTextures(20261208);
     return {
       geom: geom, index: comb.index, base: comb.base, stride: comb.stride,
       islandBase: comb.stride * comb.parts, islandCount: island.count,
+      islandBuf: islandBuf, islandCap: islandCap,
       islandVerts: island.data.length / M.VERT_FLOATS,
       textures: tex.list, perm: tex.perm,
       simUpload: sim.s.simUpload            // the per tick upload the GPU field reads
     };
+  }
+
+  // Content fingerprint of a shell, so a test can prove the buffer follows terrainH without
+  // mapping a storage buffer back to the CPU. Strided because it only has to change when the
+  // shell changes.
+  function islandStamp(arr, count) {
+    let h = 2166136261;
+    const n = count * M.VERT_FLOATS;
+    for (let i = 0; i < n; i += 7) h = Math.imul(h ^ (arr[i] * 4096), 16777619);
+    return ((h >>> 0) * 1048576 + count) % 4294967296;
+  }
+
+  // Rebuild and re-upload the island shell after the world was replaced (level load, scripted
+  // terrain edit). Never called from the frame loop, and it allocates nothing: mesh.js writes
+  // into the reserved array. Returns the new vertex count, or 0 when the shell does not fit.
+  function refreshIsland(ren) {
+    const s = ren.store;
+    const r = M.buildIsland(s.terrainH, GX, GY, s.noisePerm, ren.islandBuf);
+    if (r.overflow || r.count > ren.islandCap) return 0;
+    // The fifth argument counts elements, not bytes - the same form the instance uploads below use.
+    ren.gpu.device.queue.writeBuffer(ren.gpu.geomBuf, ren.islandBase * M.VERT_FLOATS * 4,
+      r.data, 0, r.count * M.VERT_FLOATS);
+    ren.islandCount = r.count;
+    ren.islandHash = islandStamp(r.data, r.count);
+    return r.count;
   }
 
   // Which parts let the GPU field set their emissive instead of the CPU: 1 = fluid glow,
@@ -83,6 +115,8 @@
       nParts: 0, nItems: 0, nClouds: 0, nGhost: 0,
       ghostOn: 0, ghostCell: -1, ghostKind: 0, ghostRot: 0, ghostTintOk: -1,
       islandCount: assets.islandCount, islandBase: assets.islandBase,
+      islandBuf: assets.islandBuf, islandCap: assets.islandCap,
+      islandHash: islandStamp(assets.islandBuf, assets.islandCount),
       // The cut sits above the brightest cloud sea puff (~1.5 linear) and below every emissive
       // part, so a large bright background cannot add a screen wide veil over the island.
       sunI: 3.40, exposure: 0.95, shadowOn: 1, bloomOn: 1, bloomCut: 1.70, bloomSpread: 2.6,
@@ -428,6 +462,7 @@
 
   const RENDER = {
     makeAssets: makeAssets, attach: attach, frame: frame, snapshotPrev: snapshotPrev,
+    refreshIsland: refreshIsland, islandStamp: islandStamp,
     setGhostTint: setGhostTint, BASE_Z: BASE_Z, ITEM_LIFT: ITEM_LIFT
   };
   AF.RENDER = RENDER;

@@ -142,6 +142,16 @@
     this.last = 0;
   }
 
+  // Same writer into an array the caller owns, so reloading a level rewrites the island shell
+  // without allocating geometry. Overflow is reported instead of growing (see buildIsland).
+  function FixedBuilder(arr) {
+    this.arr = arr;
+    this.cap = (arr.length / VERT_FLOATS) | 0;
+    this.count = 0;
+    this.last = 0;
+    this.overflow = 0;
+  }
+
   // flatShade: the normal is computed from the triangle, so quad order matters (CCW)
   function tri(b, p0, p1, p2, m, aux) {
     const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
@@ -152,7 +162,14 @@
     const vs = [p0, p1, p2];
     for (let i = 0; i < 3; i++) {
       const p = vs[i];
-      b.v.push(p[0], p[1], p[2], m, nx, ny, nz, aux);
+      if (b.arr) {
+        if (b.count >= b.cap) { b.overflow = 1; continue; }
+        const o = b.count * VERT_FLOATS;
+        b.arr[o] = p[0]; b.arr[o + 1] = p[1]; b.arr[o + 2] = p[2]; b.arr[o + 3] = m;
+        b.arr[o + 4] = nx; b.arr[o + 5] = ny; b.arr[o + 6] = nz; b.arr[o + 7] = aux;
+      } else {
+        b.v.push(p[0], p[1], p[2], m, nx, ny, nz, aux);
+      }
       b.count++;
       b.last = b.count - 1;
     }
@@ -441,8 +458,13 @@
   // identical (no cracks) while still reading as hand hewn rock.
   // Materials: 5 grass on the deck, 4 rock on the cliffs, 11 pale stone on the underside.
   const ISLAND_TOP = 5, ISLAND_SIDE = 4, ISLAND_BOTTOM = 11;
-  function buildIsland(terrainH, gx, gy, perm) {
-    const b = new Builder();
+  // `out` (optional) is a Float32Array the caller owns, wide enough for the shell: the boot path
+  // leaves it out and gets an array of its own, a level reload passes one in and only has to
+  // report `count`. Heights are clamped to 1..4 by genWorld, so a shell never needs more than
+  // gx*gy*(12 + 24*4) vertices; render reserves twice the boot island, which is well above that
+  // for the worlds the page can show (measured: 14.7k boot, 15.8k for levels 1..3).
+  function buildIsland(terrainH, gx, gy, perm, out) {
+    const b = out ? new FixedBuilder(out) : new Builder();
     const solid = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < gx && y < gy &&
       z < terrainH[y * gx + x];
     const wob = (i, j, k) => perlin2(perm, i * 0.31 + k * 7.13, j * 0.29 - k * 3.71);
@@ -492,7 +514,8 @@
         }
       }
     }
-    return { data: new Float32Array(b.v), count: b.count };
+    return out ? { data: out, count: b.count, overflow: b.overflow }
+      : { data: new Float32Array(b.v), count: b.count, overflow: 0 };
   }
 
   // ---- procedural noise (self contained, seeded) -------------------------------

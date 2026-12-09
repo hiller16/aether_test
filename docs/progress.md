@@ -2,9 +2,11 @@
 
 ## 0. 現在在哪
 
-**M4 倒帶與藍圖完成**（W 組 13 條全綠，`node tests/verify.js --full` 142/142），tag `aether-m4`。
-按住 Z 以 9× 實速回退 30 s 視窗；B 框選 → R 轉向 → 左鍵整塊貼上，全部走命令日誌。
-下一步 M5 關卡與介面（HUD 已有倒帶列，任務／目標清單尚未接）。
+**M5 關卡與介面進行中**（WP1 關卡資料、WP2 過關腳本、WP3 介面已完成；WP4 音效、WP5 啟動場景
+還沒做）。`node tests/verify.js --full` **157/157**、`npm.cmd test` 121/121。
+三關可破（K01 56.1 s／K02 71.1 s／K03 92.1 s）、憨玩家只過第一關（K04）、HUD 五個區塊與
+結算面板都接上（Z05 最壞節點 4 次/秒）。
+詳細進度與踩坑見 §6，下一步照 `docs/plans/04-m5-levels-hud.md` 的 WP4 接。
 
 | 里程碑 | 狀態 |
 |---|---|
@@ -15,7 +17,7 @@
 | M2 基本渲染 | **完成**（R 組 19 條，`--full` 109/109，每幀 14 draw call） |
 | M3 GPU 場模擬 | **完成**（G01–G06、R09、Z03、Z04；`--full` 119/119，每幀 18 draw call） |
 | M4 倒帶與藍圖 | **完成**（W01–W13；`--full` 142/142，倒帶 8.99× 實速、藍圖 18/18 格） |
-| M5 關卡與介面 | 未開始 |
+| M5 關卡與介面 | **進行中**（WP1～WP3：三關 + K 組 Node 全綠、HUD 五區塊；`--full` 157/157。WP4 音效、WP5 啟動場景待做） |
 | M6 打磨與效能 | 未開始 |
 
 ## 1. M1 做了什麼
@@ -367,7 +369,62 @@ G02／G03／G06／R09／Z04 的比例與計數每次都在同一位數。
 3. 藍圖要能存進「槽」（`BP_MAX = 1024` 已預配置），並支援多個槽切換。
 4. 驗收：H 組（介面／流程）＋ Z05–Z07。
 
-## 6. 接手必讀
+## 6. M5 做了什麼（關卡與介面，進行中）
+
+計畫：`docs/plans/04-m5-levels-hud.md`（工作包 WP1～WP5）。目前 **WP1～WP3 完成**，
+WP4 音效、WP5 啟動場景與文件同步還沒做。
+
+| 工作包 | 做了什麼 | 檔案 |
+|---|---|---|
+| WP1 | `src/level.js`：三關的資料台（seed、`shape` 整平清單、脈／噴口／泉坐標、portal、cam、`goal`／`teach`／`extra`）、`loadLevel`／`sample`／`statsOf`、進度只增不減、峰值溫度、L3 的 20 s 滾動窗口 | `src/level.js`、`tests/levels.js`（7 條） |
+| WP2 | `tests/script.js`（逐 tick 取樣的執行器）＋ 四份腳本 `tests/scripts/{l1,l2,l3,l3_dry}.js` ＋ K04 的憨玩家 | `tests/script.js`、`tests/scripts/*.js`（8 條） |
+| WP3 | `src/hud.js`：目標面板、儀表板、14 顆建造鈕、結算面板、狀態列；節點全部開機建好，`setText` 內建 Z05 計數器（重複文字不寫） | `src/hud.js`、`src/index.template.html`、`src/main.js`、`tests/hud.js`（8 條） |
+
+### 6.1 M5 驗證（截至 WP3，實際跑過的指令與輸出）
+
+| 指令 | 結果 |
+|---|---|
+| `node tests/verify.js --full` | **157/157 passed (with browser)** |
+| `npm.cmd test`（workspace 根） | **121/121 passed (fast, no browser)** |
+| `node tests/levels.js` | 7/7（K06 進度單調、峰值、滾動窗口） |
+| `node tests/script.js` | 8/8：K01 56.1 s、K02 71.1 s、K03 92.1 s（反應爐峰值 58.7 °C、窗口 36.0 core/min）、K04 3/3、K06 0 次倒退、K07 峰值 88.0 °C |
+| `node tests/hud.js` | 8/8：Z05 最壞節點 4 次/秒（42 節點、1081 幀、62 次寫入）、K05 三關、島嶼外殼、S05 14/14、K08 12 欄 |
+| `node tools/hotscan.js` | 4 region／488 行、**0 命中** |
+| `node tools/check.js` | 9 項全 ok（raw 270,489 B／gzip 81,976 B，預算 1,500,000／450,000） |
+
+### 6.2 M5 踩到的坑（WP3 看畫面才抓出來的前兩條）
+
+1. **島嶼外殼是「烤進去」的幾何，換關卡必須重建。** `makeAssets` 只在開機把
+   `M.buildIsland(terrainH)` 的頂點塞進 `gpu.geomBuf`，所以 `loadLevel()` 換掉 `terrainH`
+   之後，畫面還是舊世界的島——關卡 1 的大平台直接出現一塊純黑（新地形比舊殼高，看到的是殼的內側）。
+   修法：開機預留 `islandCap = 2×` 開機殼的頂點空間（`mesh.js` 的 `buildIsland(..., out)`
+   寫進呼叫方給的陣列，高度被 `genWorld` 夾在 1..4，所以 2× 遠大於任何世界需要的量：實測
+   開機 15,480、三關 15,648／15,732／15,792），換關卡時 `RENDER.refreshIsland(ren)` 重建 +
+   `writeBuffer` 那一段，`ren.islandCount` 跟著改。**不新增 GPU buffer**，所以 Z04（第 100 幀後
+   `create* = 0`）不受影響。測試是 `tests/hud.js` 那條「a level load rewrites the island shell」，
+   把頁面的頂點數和 Node 端獨立算出來的數字比對。
+2. **`fastForward` 不能拿「tick 恰好等於」比對腳本。** 腳本的 op 是從「關卡載入」開始編號，
+   但頁面在 `loadLevel()` 和 `fastForward()` 之間已經跑過十來幀，前面十幾個 op（礦機、熔爐）
+   全部過期，只剩末端四條綁帶建起來 → 0 產出。改成第一輪先把**所有已到期的 op**依腳本順序補上
+   （`t === 0 ? o[0] > tick : o[0] !== tick`）。
+3. **這台機台的 Chromium 把 `writeBuffer(buf, off, data, dataOffset, size)` 的第 5 參數當成
+   「元素數」而不是規格寫的「位元組數」**（讀回驗證：`size=8` 寫進 8 個 float）。程式裡原有的
+   上傳一律傳元素數（`n * IFLOATS`），`refreshIsland` 跟隨同一個寫法；換成規格嚴格的引擎時
+   這批呼叫會只寫 1/4，是移植時要留意的地方。
+4. **結算面板是「紀錄」不是「即時」**：`statsOf()` 的時間用過關當下的 `goalTick`，所以按住 Z
+   倒帶之後面板會出現「已過關但送達 14/20」。K08 只比對面板與 `stats()` 是否一致（一致），
+   這個語意要改的話得先動 K06 的「倒帶除外」。
+
+### 6.3 M5 尚未做（老實寫）
+
+- **WP4 音效**（Z06）：`src/audio.js` 還沒建，`AudioContext` 節點圖與 voice pool 計數器未接。
+- **WP5**：啟動場景還是 showcase（S06 要求 10 秒內進入關卡 1）；`?level=` 參數、Z07 每幀白名單
+  計數、`acceptance.md` 的 S06 實測值、README 的 M5 段落都還沒做。
+- 倒帶沒有時間軸 UI；藍圖沒有「槽」；HUD 的「不可負擔」只看 `canBuild`（沒有經濟系統）。
+- 建造鈕副標裡幫浦顯示 `free->-`、反應爐 `1C+W->- <85C`：這兩種「吃流體不吐物品」的零件
+  文字最弱，M6 若要更好看，資料要從 `D.RECIPE` 補一個 fluid 輸出欄位。
+
+## 7. 接手必讀
 
 - **命令是唯一的世界修改入口**（M4 起）：`main.js` 只 `pushCommand`，`applyCommand` 是唯一真的動
   狀態的地方。M5 的任務、M6 的選單都要走這條路，否則那一類操作不會被倒帶、也不會進日誌。

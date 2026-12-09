@@ -109,7 +109,7 @@
 | Z02 | Node 堆積不增長 | `node tests/alloc.js` | 10000 tick 的 heapUsed 增量 | < 256 KB（每 tick < 26 B） |
 | Z03 | Chrome 堆積不增長 | `node tests/verify.js --full` | 60 s 壓力場景的 used heap 增量與鋸齒幅度（`performance.memory.usedJSHeapSize`，無頭 Chrome 加 `--enable-precise-memory-info`；`file://` 拿不到 `measureUserAgentSpecificMemory`） | 增量 < 4 MB、單次鋸齒 < 2 MB（實測 −16.32 MB／0.49 MB，31 樣本 31.4→16.0 MB） |
 | Z04 | GPU 物件不重建 | `node tests/verify.js --full` | 包膜 `device.create*`（buffer／texture／sampler／bindGroup／renderPipeline／computePipeline／shaderModule）計數，取第 100 幀前後兩張快照 | 全部 = 0（實測 frame 188→640 全部計數不變；開機共 buffer 17、texture 16、sampler 2、bindGroup 12、renderPipeline 17、computePipeline 3、shaderModule 33） |
-| Z05 | HUD 更新節流 | `node tests/verify.js --full` | DOM textContent 寫入次數計數器（每秒） | ≤ 4 次/秒/節點 |
+| Z05 | HUD 更新節流 | `node tests/verify.js --full` | DOM textContent 寫入次數計數器（每秒） | ≤ 4 次/秒/節點（實測 42 個節點、1081 幀內最壞節點 4 次/秒、總寫入 62 次；HUD 時鐘 `HUD_PERIOD = 250` ms） |
 | Z06 | 音效節點复用 | `node tests/verify.js --full` | 開機建好節點圖，播放期間新建 AudioNode 計數 | ≤ 8 個/秒，且不超過 voice pool |
 | Z07 | WebGPU 必配呼叫白名單 | `node tests/verify.js --full` | 每幀新物件只來自白名單呼叫；其他 create* 為 0，合計有上界 | 每幀白名單呼叫 ≤ 40、其他 create* = 0 |
 
@@ -134,7 +134,7 @@
 | S02 | 無第三方引擎 | `node tools/check.js` | 無 three、babylon、playcanvas、gl-matrix、jsdelivr、unpkg 字樣 | 命中數 = 0 |
 | S03 | 檔案大小 | `node tools/check.js` | 回報原始與 gzip 位元組數（Node zlib level 9） | raw ≤ 1500000 B、gzip ≤ 450000 B |
 | S04 | minify 版可執行 | `node tests/verify.js --full` | dist/index.min.html 載入無錯誤並通過 R03、R07、R08 抽驗 | 3 條抽驗全綠、回報 min 與 min+gzip |
-| S05 | 沒有佔位入口 | `node tools/check.js` | 無 TODO/FIXME/not implemented；UI 每個按鈕模擬點擊一次都要有反應 | 無效入口 = 0 |
+| S05 | 沒有佔位入口 | `node tools/check.js` | 無 TODO/FIXME/not implemented；UI 每個按鈕模擬點擊一次都要有反應 | 無效入口 = 0（實測 `tools/check.js` 三項掃描皆 clean；14 顆按鈕 `.click()` 全部把 `hud.slot()` 切成自己的編號，且每顆的副標都是即時配方文字，例：`up one level`、`3O->2P 2s <90C`、`2P+30A->1C 3s <95C`） |
 | S06 | 雙擊即玩 | `node tests/verify.js --full` | 以 file:// 開啟 10 秒內進入關卡 1、可建造、無錯誤 | 10 s 內 ready 且能放置 1 個建築 |
 
 ## K 關卡
@@ -145,10 +145,10 @@
 | K02 | 關卡 2 可破 | `node tests/script.js l2` | 送達 12 core，腳本用到分流器與至少兩個高度層 | 420 遊戲秒內、splitter ≥ 1、層數 ≥ 2 |
 | K03 | 關卡 3 可破 | `node tests/script.js l3` | 40 core + 全程溫度 ≤ 85 °C + 20 秒窗口 ≥ 30 core/min 連續 20 秒 | 600 遊戲秒內三個條件全綠 |
 | K04 | 難度遞增 | `node tests/script.js --naive` | 同一個最憨策略：L1 過、L2 產能不足不過、L3 冷卻不足不過 | 三個結果都如預期（三個斷言） |
-| K05 | 教學引導存在 | `node tests/verify.js --full` | 每關第一個目標文字出現在 HUD 並與 level.goal 一致 | 三關都一致 |
+| K05 | 教學引導存在 | `node tests/verify.js --full` | 每關第一個目標文字出現在 HUD 並與 level.goal 一致 | 三關都一致（實測三關的 goal.title／goal.text／goal.teach 逐字等於 `level.js`，面板 visibility=visible，教學各 2/2 行） |
 | K06 | 目標進度條單調 | `node tests/script.js l3` | 整個腳本期間進度值不減（倒帶除外），過關時到達頂 | 無倒退、結束 = 100% |
 | K07 | 關卡 3 的反例 | `node tests/script.js l3_dry` | 拆掉一條雲水管後峰值溫度超標且不過關 | 峰值 > 85 °C、600 s 內未過關 |
-| K08 | 結算統計正確 | `node tests/verify.js --full` | 過關面板的每個欄位與 `__aether.stats()` 對照 | 0 個欄位為 0 或缺失 |
+| K08 | 結算統計正確 | `node tests/verify.js --full` | 過關面板的每個欄位與 `__aether.stats()` 對照 | 0 個欄位為 0 或缺失（實測關卡 1 於 tick 1694（56.5 s）過關，面板 12 欄與 `__aether.stats()` 逐欄相同、0 欄為 0；面板欄位清單 = `LEVEL.PANEL`） |
 
 ## 量測與判定細節
 

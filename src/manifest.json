@@ -15,6 +15,7 @@
     "gpu.js",
     "field.js",
     "render.js",
+    "hud.js",
     "main.js"
   ],
   "shaders": [
