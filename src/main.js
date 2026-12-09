@@ -98,8 +98,9 @@
   };
   globalThis.__aether = api;
 
-  let sim = null, cam = null, gpu = null, ren = null, hud = null;
+  let sim = null, cam = null, gpu = null, ren = null, hud = null, audio = null;
   const HUD = AF.HUD;                  // src/hud.js: goal, dashboard, build bar, settlement
+  const AU = AF.AUDIO;                  // src/audio.js: the node graph built at boot (plan 13)
   const ray = new Float32Array(6);
   const mouse = { nx: 0, ny: 0, has: false, drag: 0, lx: 0, ly: 0 };
   let slot = 0, rot = 0, reason = 0, shiftKey = false;
@@ -333,16 +334,18 @@
     if (BP.info().count > 0 && bpAnchor < 0 && !shiftKey) {
       // A held blueprint pastes as a block: one BUILD per building, in the order the plan proved
       // works, so a paste rewinds and replays like any other build (plan 9.1, W04).
-      BP.paste(sim, ghostXYZ[0], ghostXYZ[1], ghostXYZ[2], undefined, 1);
+      if (BP.paste(sim, ghostXYZ[0], ghostXYZ[1], ghostXYZ[2], undefined, 1) > 0) AU.play(audio, 'thunk');
       return;
     }
-    if (shiftKey) AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, c, 0);
-    else if (reason === 0) AF.SIM.pushCommand(sim, AF.SIM.CMD.BUILD, c, (rot << 4) | PALETTE[slot]);
+    const put = shiftKey ? AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, c, 0)
+      : (reason === 0 ? AF.SIM.pushCommand(sim, AF.SIM.CMD.BUILD, c, (rot << 4) | PALETTE[slot]) : 0);
+    if (put) AU.play(audio, shiftKey ? 'click' : 'thunk');
   }
 
   // ---- input -------------------------------------------------------------------
   function bindInput() {
     canvas.addEventListener('pointerdown', (ev) => {
+      AU.wake(audio);                   // the browser lets the clock start on this click
       toNdc(ev); updateGhost();
       if (ev.button === 2) mouse.drag = 1;
       else if (ev.button === 1) mouse.drag = 2;
@@ -366,6 +369,7 @@
     }, { passive: false });
     canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
     window.addEventListener('keydown', (ev) => {
+      AU.wake(audio);
       shiftKey = ev.shiftKey;
       const code = ev.code;
       if (code === 'KeyR') {
@@ -377,6 +381,7 @@
       else if (code === 'KeyE') slot = (slot + 1) % PALETTE.length;
       else if (code === 'KeyQ') slot = (slot + PALETTE.length - 1) % PALETTE.length;
       else if (code === 'KeyV') ren.shadowOn = ren.shadowOn ? 0 : 1;
+      else if (code === 'KeyM') AU.toggle(audio);
       else if (code === 'KeyX') {
         updateGhost();
         if (ren.ghostCell >= 0 && !rewinding) AF.SIM.pushCommand(sim, AF.SIM.CMD.REMOVE, ren.ghostCell, 0);
@@ -427,6 +432,35 @@
     if (i.count > 0) return '   BP ' + i.count + ' (' + i.w + 'x' + i.h + ') turn ' + (i.turn * 90);
     if (bpAnchor >= 0) return '   BP corner 1 of 2';
     return '';
+  }
+
+  // The sounds that follow a level instead of an event, sampled on the interface clock: how much
+  // the furnaces and the forge are really making, how hot the reactor core is, and how fast the
+  // world runs backwards. The counters are read instead of the per-tick flags on purpose, because
+  // updateHeat clears those at the end of every tick and between two frames they are always zero.
+  // A negative temperature tells the module this map has no reactor at all.
+  let madeMark = 0, hotMark = 0, wonMark = 0;
+  function soundUpdate(back) {
+    const s = sim.s, st = s.stats;
+    const made = st[D.ST.MADE_ORE] + st[D.ST.MADE_PLATE] + st[D.ST.MADE_CORE];
+    const perSec = (made - madeMark) * (1000 / HUD_PERIOD);
+    madeMark = made;
+    const lm = s.listMachine, n = s.listCount[2];
+    let makers = 0, cores = 0, heat = 0;
+    for (let i = 0; i < n; i++) {
+      const c = lm[i], k = s.cellKind[c] & 15;
+      if (k === D.K.FURNACE || k === D.K.FORGE) makers++;
+      else if (k === D.K.REACTOR) { cores++; heat += s.cellTemp[c]; }
+    }
+    // A furnace at full rate makes 0.5 plate/s, a forge 0.33 core/s; 0.45 is between the two, so a
+    // line that runs flat out holds the hiss at its ceiling instead of clipping past it.
+    const busy = makers > 0 ? perSec / (0.45 * makers) : 0;
+    const temp = cores > 0 ? (heat / cores - D.AMB) / (90 - D.AMB) : -1;
+    AU.levels(audio, busy, temp, back);
+    const over = st[D.ST.OVERHEAT];
+    if (over !== hotMark) { hotMark = over; AU.play(audio, 'beep'); }
+    const w = LV.won(sim) ? 1 : 0;
+    if (w !== wonMark) { wonMark = w; if (w) AU.play(audio, 'chord'); }
   }
 
   // The object the HUD reads. Filled in place so the 4 Hz update allocates nothing either; the
@@ -540,6 +574,7 @@
     if (now - hudAt >= HUD_PERIOD) {
       hudAt += HUD_PERIOD;
       if (now - hudAt >= HUD_PERIOD) hudAt = now;   // a long stall: catch up by skipping, not twice
+      soundUpdate(rewinding ? (dt > REWIND_SLOW ? 1 : 2) : 0);
       updateHud(now);
     }
     requestAnimationFrame(frame);
@@ -576,9 +611,13 @@
       // The interface exists once the world does: every node it will ever own is made here.
       hud = HUD.create(document, { palette: PALETTE, names: NAMES, onPick: function (i) { slot = i; } });
       HUD.show(hud, 1);
+      // Sound is built the same way as the interface: every node at boot, before the first frame,
+      // so playing anything afterwards only moves a gain or a frequency (Z06).
+      audio = AU.attach();
       api.debug = { ren: ren, cam: cam, gpu: gpu, sim: sim, hud: hud };
       api.field = AF.FIELD.hooks(gpu.field, sim);   // acceptance probes (docs/acceptance.md G/Z)
       api.hud = HUD.hooks(hud);                     // Z05 counters, K05/K08 panel reads
+      api.sound = AU.hooks(audio);                  // Z06 counters and a mouse-free way to play
       api.gpu = 'ok';
       if (boot && boot.classList) boot.classList.add('live');
       last = performance.now();

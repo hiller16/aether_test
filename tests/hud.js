@@ -47,7 +47,13 @@ async function run(add, opts) {
   const out = (opts && opts.out) || path.join(ROOT, '_test');
   fs.mkdirSync(out, { recursive: true });
   const LV = loadLevels();
-  const b = await cdp.launch({ width: 1280, height: 800, budgetLabel: 'interface', budgetMs: 300000 });
+  const OVERHEAT_AT = globalThis.AF.DEFS.ST.OVERHEAT;    // the counter that drives the beep
+  // The autoplay flag lets the audio clock run without a mouse: without one a real browser leaves
+  // the context suspended, and a suspended clock would freeze the voice pool rather than reuse it.
+  const b = await cdp.launch({
+    width: 1280, height: 800, budgetLabel: 'interface', budgetMs: 300000,
+    flags: ['--autoplay-policy=no-user-gesture-required']
+  });
   const js = (s) => b.eval(s);
   try {
     await b.open(PAGE + '?scene=showcase', 2500);
@@ -103,6 +109,35 @@ async function run(add, opts) {
       (over.length ? ' OVER CAPACITY ' + over.join(',') : '') +
       (repeated.length ? ' UNCHANGED ' + repeated.join(',') : ''));
 
+    // ---- Z06 the node graph is built at boot and playing spends nothing ------------
+    const s0 = JSON.parse(await js('JSON.stringify(__aether.sound.stats())'));
+    const c0 = Date.now();
+    // Take every voice the pool has, then four more: the overflow has to be refused, not built.
+    const burst = await js('(function () { var s = __aether.sound, got = 0, shut = 0;'
+      + ' for (var i = 0; i < 12; i++) { if (s.play("beep")) got++; else shut++; }'
+      + ' return got + " " + shut + " " + s.stats().free; })()');
+    await cdp.sleep(1500);
+    // Then every sound the game knows, while the world keeps running behind the interface clock.
+    const rest = await js('(function () { var s = __aether.sound, n = 0;'
+      + ' n += s.play("thunk"); n += s.play("thunk"); n += s.play("click");'
+      + ' n += s.play("chord"); n += s.play("beep"); n += s.play("nope"); return String(n); })()');
+    await cdp.sleep(2500);
+    const s1 = JSON.parse(await js('JSON.stringify(__aether.sound.stats())'));
+    const secs = (Date.now() - c0) / 1000;
+    const perSec = (s1.created - s0.created) / secs;
+    add('Z06 the sound graph is built at boot and playing creates no node',
+      s0.ok === 1 && s0.created >= 20 && s1.state === 'running' && s1.voices === 8
+      && perSec <= 8 && s1.updates - s0.updates >= 12,
+      s0.created + ' nodes at boot, ' + (s1.created - s0.created) + ' created while playing over ' +
+      secs.toFixed(1) + ' s = ' + perSec.toFixed(2) + '/s (ceiling 8), pool ' + s1.voices +
+      ', clock ' + s1.state + ', ' + (s1.updates - s0.updates) + ' level updates at 4 Hz');
+    const got = burst.split(' ');
+    add('Z06 the eight voice pool is shared: a burst past the end is refused and voices come back',
+      got[0] === '8' && got[1] === '4' && got[2] === '0' && rest === '5' && s1.drops >= 4,
+      'burst took ' + got[0] + ' refused ' + got[1] + ' (free ' + got[2] + '), after 1.5 s ' +
+      rest + ' of 5 sounds played again, ' + s1.drops + ' refused in total, ' +
+      s1.hits + ' hits');
+
     // ---- S05 every button of the build bar reacts ---------------------------------
     const nb = Number(await js('String(document.querySelectorAll("#hud .btn").length)'));
     const inert = [], noRecipe = [];
@@ -149,6 +184,24 @@ async function run(add, opts) {
       (zeros.length ? ', zero: ' + zeros.join(' ') : '') +
       ' | cleared at tick ' + ft + ' (' + st.seconds + ' s, ' + st.delivered + '/' + st.target +
       ', ' + st.buildings + ' buildings, peak ' + st.peakTemp + ' C, rewinds ' + st.rewinds + ')');
+
+    // ---- Z06 the world fires its own sounds, without a mouse or a new node ---------
+    // Between the earlier read and this one the page cleared level 1 on its own, so the chord came
+    // from the game and not from a test clicking.
+    const s2 = JSON.parse(await js('JSON.stringify(__aether.sound.stats())'));
+    add('Z06 clearing a level sounds the chord through the pool and creates no node',
+      s2.hits > s1.hits && s2.created === s1.created && s2.free > 0,
+      (s2.hits - s1.hits) + ' sound came from the world clearing itself, ' +
+      (s2.created - s1.created) + ' node created, ' + s2.free + '/' + s2.voices + ' voices free again');
+    // The overheat latch is the other event sound. Nudging the counter the module reads proves the
+    // detection path - the interface tick notices and spends one voice on it.
+    await js('__aether.debug.sim.s.stats[' + OVERHEAT_AT + ']++;1');
+    await cdp.sleep(420);
+    const s3 = JSON.parse(await js('JSON.stringify(__aether.sound.stats())'));
+    add('Z06 an overheat latch is heard on the next interface tick',
+      s3.hits === s2.hits + 1 && s3.created === s2.created,
+      (s3.hits - s2.hits) + ' hit for one latch within 420 ms, ' +
+      (s3.created - s2.created) + ' node created, ' + s3.drops + ' refused in total');
 
     const errs = b.pageErrors.concat(b.consoleErrors || []);
     add('interface group finished with no page errors', errs.length === 0,

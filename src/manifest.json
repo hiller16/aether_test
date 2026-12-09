@@ -16,6 +16,7 @@
     "field.js",
     "render.js",
     "hud.js",
+    "audio.js",
     "main.js"
   ],
   "shaders": [

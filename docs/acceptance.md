@@ -110,7 +110,7 @@
 | Z03 | Chrome 堆積不增長 | `node tests/verify.js --full` | 60 s 壓力場景的 used heap 增量與鋸齒幅度（`performance.memory.usedJSHeapSize`，無頭 Chrome 加 `--enable-precise-memory-info`；`file://` 拿不到 `measureUserAgentSpecificMemory`） | 增量 < 4 MB、單次鋸齒 < 2 MB（實測 −16.32 MB／0.49 MB，31 樣本 31.4→16.0 MB） |
 | Z04 | GPU 物件不重建 | `node tests/verify.js --full` | 包膜 `device.create*`（buffer／texture／sampler／bindGroup／renderPipeline／computePipeline／shaderModule）計數，取第 100 幀前後兩張快照 | 全部 = 0（實測 frame 188→640 全部計數不變；開機共 buffer 17、texture 16、sampler 2、bindGroup 12、renderPipeline 17、computePipeline 3、shaderModule 33） |
 | Z05 | HUD 更新節流 | `node tests/verify.js --full` | DOM textContent 寫入次數計數器（每秒） | ≤ 4 次/秒/節點（實測 42 個節點、1081 幀內最壞節點 4 次/秒、總寫入 62 次；HUD 時鐘 `HUD_PERIOD = 250` ms） |
-| Z06 | 音效節點复用 | `node tests/verify.js --full` | 開機建好節點圖，播放期間新建 AudioNode 計數 | ≤ 8 個/秒，且不超過 voice pool |
+| Z06 | 音效節點复用 | `node tests/verify.js --full` | 開機建好節點圖，播放期間新建 AudioNode 計數 | ≤ 8 個/秒，且不超過 voice pool（實測開機建好 34 個節點、播放 4.0 s 期間**新建 0 個 = 0.00/秒**；pool 固定 8：12 連發取 8 拒 4、1.5 s 後全數回收可再用；過關和過熱各自發 1 次也未新建節點） |
 | Z07 | WebGPU 必配呼叫白名單 | `node tests/verify.js --full` | 每幀新物件只來自白名單呼叫；其他 create* 為 0，合計有上界 | 每幀白名單呼叫 ≤ 40、其他 create* = 0 |
 
 ## P 效能（Chrome 158、1920×1200、壓力場景）
